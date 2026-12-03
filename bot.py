@@ -583,6 +583,18 @@ def heartbeat(name, value=None):
 def report_error(area, exc=None):
     # Never print raw exception text, URLs, credentials, or customer data.
     typ = type(exc).__name__ if exc is not None else 'Error'
+    # Only numeric status codes and fixed operation names; never raw provider bodies or URLs.
+    if isinstance(exc, HTTPError):
+        code = exc.code
+        if type(code) is int and 100 <= code <= 599:
+            typ += f' HTTP {code}'
+        operation = getattr(exc, 'calido_operation', None)
+        if operation in ('payments_list', 'refunds_list', 'payment_lookup'):
+            typ += ' ' + operation
+    elif isinstance(exc, apihelper.ApiTelegramException):
+        code = getattr(exc, 'error_code', None)
+        if type(code) is int and 100 <= code <= 599:
+            typ += f' HTTP {code}'
     with err_lock:
         errors.append((time.time(), area[:80], typ[:80]))
     log.warning('%s: %s', area, typ)
@@ -1405,8 +1417,15 @@ def yookassa_get(path,params=None):
     from urllib.request import build_opener, HTTPRedirectHandler
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self,*args,**kwargs): return None
-    with build_opener(NoRedirect()).open(req,timeout=8) as response:
-        raw=response.read(2*1024*1024+1)
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=8) as response:
+            raw=response.read(2*1024*1024+1)
+    except HTTPError as exc:
+        exc.calido_operation = ('payments_list' if path == 'payments' else
+                                'refunds_list' if path == 'refunds' else 'payment_lookup')
+        try: exc.close()
+        except Exception: pass
+        raise
     if len(raw)>2*1024*1024: raise ValueError('Provider response too large')
     data=json.loads(raw)
     if not isinstance(data,dict): raise ValueError('Invalid provider response')
@@ -1552,9 +1571,15 @@ def monitor_loop():
                 heartbeat('db',True)
                 with state_lock: snapshot=dict(state)
                 for name,max_age in [('poll',90),('scheduler',30),('outbox',90)]:
-                    monitor_condition(cur,name,now-STARTED>120 and now-snapshot[name]>max_age,f'🚨 Компонент {name} не отвечает.',f'✅ Компонент {name} восстановлен.',now)
-                monitor_condition(cur,'yookassa',now-STARTED>420 and (not provider_enabled() or not snapshot['reconcile_ok'] or now-snapshot['reconcile']>900),
-                                  '⚠️ Сверка ЮKassa недоступна. Проверьте ключи и подключение. Нужна ручная сверка.', '✅ Сверка ЮKassa восстановлена.',now)
+                    healthy = bool(snapshot[name]) and now-snapshot[name] <= max_age
+                    # Startup grace suppresses alerts, not existing incident state.
+                    if healthy or now-STARTED>120:
+                        monitor_condition(cur,name,not healthy,f'🚨 Компонент {name} не отвечает.',f'✅ Компонент {name} восстановлен.',now)
+                provider_healthy = (provider_enabled() and snapshot['reconcile_ok'] and
+                                    bool(snapshot['reconcile']) and now-snapshot['reconcile']<=900)
+                if provider_healthy or now-STARTED>420:
+                    monitor_condition(cur,'yookassa',not provider_healthy,
+                                      '⚠️ Сверка ЮKassa недоступна. Проверьте ключи и подключение. Нужна ручная сверка.', '✅ Сверка ЮKassa восстановлена.',now)
                 cur.execute('''SELECT * FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE AND alert_sent=FALSE
                     AND kind IN ('barista','reminder') AND created_at<%s ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED''',(now-120,))
                 for row in cur.fetchall():
@@ -1738,7 +1763,7 @@ def admin_command(message,cmd,args):
             except OSError: pass
             text=(f'☕️ Calido Coffee — диагностика\nPostgreSQL: доступна\nTelegram polling: {"работает" if now-s["poll"]<90 else "нет свежего сигнала"}\n'
                 f'Планировщик: {"работает" if now-s["scheduler"]<30 else "нет сигнала"}\nОчередь: {q}\n'
-                f'ЮKassa: {"OK" if s["reconcile_ok"] else "не проверена / ошибка / ручной режим"}\nПроблемные платежи: {issues}\n'
+                f'ЮKassa: {"OK" if provider_enabled() and s["reconcile_ok"] and now-s["reconcile"]<=900 else "не проверена / ошибка / ручной режим"}\nПроблемные платежи: {issues}\n'
                 f'База: {size/1024/1024:.2f} МБ\nRAM процесса: {mem}\nСоединения: {connections}/{DB_MAX}\n'
                 f'Время работы: {int((now-STARTED)/60)} мин.\nПриём новых заказов: {"включён" if ORDERS_ENABLED else "приостановлен"}')
         elif cmd=='queue':
@@ -1832,7 +1857,7 @@ def run_bot():
     offset=None
     while True:
         try:
-            heartbeat('poll')
+            # Report a successful Telegram API response, not merely an attempted request.
             updates=bot.get_updates(offset=offset,limit=20,timeout=25,long_polling_timeout=20,allowed_updates=['message','pre_checkout_query','callback_query'])
             heartbeat('poll')
             for upd in updates:
