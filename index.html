@@ -10,6 +10,13 @@
             --safe-top: calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px));
             --safe-bottom: calc(var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px));
             --sticky-header-height: 110px;
+            --snowflake-color: #d4be98;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --snowflake-color: #e6d5b8;
+            }
         }
 
         html.modal-open,
@@ -25,6 +32,40 @@
             margin: 0;
             padding: calc(12px + var(--safe-top)) 15px calc(90px + var(--safe-bottom)) 15px;
             -webkit-tap-highlight-color: transparent;
+            position: relative;
+        }
+
+        /* Декоративный слой минималистичных бежевых снежинок */
+        .snow-layer {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 900;
+            overflow: hidden;
+        }
+        .modal-snow-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            z-index: 1;
+            overflow: hidden;
+            border-radius: 20px 20px 0 0;
+        }
+        .snowflake {
+            position: absolute;
+            color: var(--snowflake-color);
+            user-select: none;
+            line-height: 1;
+        }
+        .snowflake svg {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        #menu, #profile, #profile-favs, #profile-history, #checkout {
+            position: relative;
+            z-index: 1;
         }
 
         /* Закреплённый верхний блок: приветствие + кнопки + полоса категорий */
@@ -352,6 +393,10 @@
             position: relative;
             z-index: 2001;
             animation: slideUp 0.2s ease-out;
+        }
+        #modal-body {
+            position: relative;
+            z-index: 2;
         }
         @keyframes slideUp {
             from { transform: translateY(100%); }
@@ -701,6 +746,8 @@
     </style>
 </head>
 <body>
+    <!-- Фоновый слой зимних снежинок для всех экранов -->
+    <div id="global-snow-layer" class="snow-layer" aria-hidden="true"></div>
     
     <!-- Экран меню -->
     <div id="menu">
@@ -787,6 +834,7 @@
     <!-- Модальная карточка товара с модификаторами -->
     <div id="product-modal" class="modal-overlay" onclick="closeModalOnBg(event)">
         <div class="modal-card">
+            <div id="modal-snow-layer" class="modal-snow-layer" aria-hidden="true"></div>
             <button class="modal-close" onclick="closeModal()">✕</button>
             <div id="modal-body"></div>
         </div>
@@ -838,6 +886,45 @@
 
         const LIST_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="3" y1="5" x2="17" y2="5"/><line x1="3" y1="10" x2="17" y2="10"/><line x1="3" y1="15" x2="17" y2="15"/></svg>`;
         const GRID_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.2"/></svg>`;
+
+        // === МИНИМАЛИСТИЧНЫЕ БЕЖЕВЫЕ СНЕЖИНКИ С ГЛУБИНОЙ ===
+        const SNOWFLAKE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="12" y1="2" x2="12" y2="22"/><line x1="3.34" y1="7" x2="20.66" y2="17"/><line x1="3.34" y1="17" x2="20.66" y2="7"/><polyline points="9.5,4.5 12,7 14.5,4.5"/><polyline points="9.5,19.5 12,17 14.5,19.5"/><polyline points="4.3,9.7 7.6,9.5 6.8,6.3"/><polyline points="19.7,14.3 16.4,14.5 17.2,17.7"/><polyline points="6.8,17.7 7.6,14.5 4.3,14.3"/><polyline points="17.2,6.3 16.4,9.5 19.7,9.7"/></svg>`;
+
+        function renderSnowflakes(containerId, items) {
+            const container = document.getElementById(containerId);
+            if (!container) return;
+            container.innerHTML = items.map(s => `
+                <span class="snowflake" style="top:${s.top}%; left:${s.left}%; width:${s.size}px; height:${s.size}px; opacity:${s.opacity}; transform:rotate(${s.rot}deg);">${SNOWFLAKE_SVG}</span>
+            `).join('');
+        }
+
+        function initWinterSnowflakes() {
+            const globalFlakes = [
+                { top: 7, left: 10, size: 13, opacity: 0.22, rot: 12 },
+                { top: 14, left: 84, size: 19, opacity: 0.42, rot: 28 },
+                { top: 23, left: 48, size: 11, opacity: 0.16, rot: 45 },
+                { top: 31, left: 16, size: 18, opacity: 0.36, rot: 8 },
+                { top: 39, left: 76, size: 14, opacity: 0.24, rot: 33 },
+                { top: 49, left: 32, size: 21, opacity: 0.44, rot: 19 },
+                { top: 57, left: 89, size: 12, opacity: 0.18, rot: 52 },
+                { top: 65, left: 9, size: 15, opacity: 0.26, rot: 24 },
+                { top: 73, left: 61, size: 20, opacity: 0.38, rot: 10 },
+                { top: 82, left: 26, size: 12, opacity: 0.17, rot: 41 },
+                { top: 89, left: 81, size: 16, opacity: 0.30, rot: 16 },
+                { top: 94, left: 46, size: 13, opacity: 0.21, rot: 37 }
+            ];
+            const modalFlakes = [
+                { top: 8, left: 14, size: 16, opacity: 0.34, rot: 15 },
+                { top: 19, left: 82, size: 12, opacity: 0.20, rot: 38 },
+                { top: 38, left: 22, size: 11, opacity: 0.16, rot: 24 },
+                { top: 47, left: 78, size: 19, opacity: 0.40, rot: 9 },
+                { top: 66, left: 12, size: 14, opacity: 0.25, rot: 47 },
+                { top: 76, left: 68, size: 13, opacity: 0.22, rot: 31 },
+                { top: 88, left: 36, size: 17, opacity: 0.35, rot: 18 }
+            ];
+            renderSnowflakes('global-snow-layer', globalFlakes);
+            renderSnowflakes('modal-snow-layer', modalFlakes);
+        }
 
         function escapeHtml(str) {
             return String(str ?? '')
@@ -2362,6 +2449,7 @@
             }
         });
 
+        initWinterSnowflakes();
         loadStorageData();
         initCategoriesScrollFade();
         renderItems('seasonal');
