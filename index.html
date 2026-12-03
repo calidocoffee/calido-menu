@@ -51,16 +51,49 @@
             overflow: hidden;
             border-radius: 20px 20px 0 0;
         }
+        @keyframes snowDrift {
+            0% {
+                transform: translate3d(0, -16px, 0) rotate(var(--snow-rot, 0deg));
+                opacity: 0;
+            }
+            12% {
+                opacity: var(--snow-opacity, 0.25);
+            }
+            50% {
+                transform: translate3d(var(--snow-drift, 10px), 45vh, 0) rotate(calc(var(--snow-rot, 0deg) + 25deg));
+            }
+            88% {
+                opacity: var(--snow-opacity, 0.25);
+            }
+            100% {
+                transform: translate3d(calc(var(--snow-drift, 10px) * -0.5), 92vh, 0) rotate(calc(var(--snow-rot, 0deg) + 50deg));
+                opacity: 0;
+            }
+        }
+
         .snowflake {
             position: absolute;
             color: var(--snowflake-color);
             user-select: none;
             line-height: 1;
+            will-change: transform, opacity;
+            animation-name: snowDrift;
+            animation-timing-function: ease-in-out;
+            animation-iteration-count: infinite;
+            animation-fill-mode: both;
         }
         .snowflake svg {
             width: 100%;
             height: 100%;
             display: block;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .snowflake {
+                animation: none;
+                transform: rotate(var(--snow-rot, 0deg));
+                opacity: var(--snow-opacity, 0.25);
+            }
         }
 
         #menu, #profile, #profile-favs, #profile-history, #checkout {
@@ -887,40 +920,44 @@
         const LIST_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="3" y1="5" x2="17" y2="5"/><line x1="3" y1="10" x2="17" y2="10"/><line x1="3" y1="15" x2="17" y2="15"/></svg>`;
         const GRID_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.2"/></svg>`;
 
-        // === МИНИМАЛИСТИЧНЫЕ БЕЖЕВЫЕ СНЕЖИНКИ С ГЛУБИНОЙ ===
+        // === МИНИМАЛИСТИЧНЫЕ БЕЖЕВЫЕ СНЕЖИНКИ С ГЛУБИНОЙ И ПЛАВНОЙ АНИМАЦИЕЙ ===
         const SNOWFLAKE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="12" y1="2" x2="12" y2="22"/><line x1="3.34" y1="7" x2="20.66" y2="17"/><line x1="3.34" y1="17" x2="20.66" y2="7"/><polyline points="9.5,4.5 12,7 14.5,4.5"/><polyline points="9.5,19.5 12,17 14.5,19.5"/><polyline points="4.3,9.7 7.6,9.5 6.8,6.3"/><polyline points="19.7,14.3 16.4,14.5 17.2,17.7"/><polyline points="6.8,17.7 7.6,14.5 4.3,14.3"/><polyline points="17.2,6.3 16.4,9.5 19.7,9.7"/></svg>`;
 
         function renderSnowflakes(containerId, items) {
             const container = document.getElementById(containerId);
             if (!container) return;
-            container.innerHTML = items.map(s => `
-                <span class="snowflake" style="top:${s.top}%; left:${s.left}%; width:${s.size}px; height:${s.size}px; opacity:${s.opacity}; transform:rotate(${s.rot}deg);">${SNOWFLAKE_SVG}</span>
-            `).join('');
+            container.innerHTML = items.map((s, idx) => {
+                const depth = Math.min(1, Math.max(0.2, s.opacity / 0.44));
+                const duration = (22 - depth * 8 + (idx % 4) * 1.5).toFixed(1);
+                const delay = (-((idx * 3.7 + s.top * 0.25) % Number(duration))).toFixed(1);
+                const drift = (s.drift ?? ((idx % 2 === 0 ? 1 : -1) * (6 + Math.round(depth * 10))));
+                return `<span class="snowflake" style="top:${s.top}%; left:${s.left}%; width:${s.size}px; height:${s.size}px; --snow-opacity:${s.opacity}; --snow-rot:${s.rot}deg; --snow-drift:${drift}px; animation-duration:${duration}s; animation-delay:${delay}s;">${SNOWFLAKE_SVG}</span>`;
+            }).join('');
         }
 
         function initWinterSnowflakes() {
             const globalFlakes = [
-                { top: 7, left: 10, size: 13, opacity: 0.22, rot: 12 },
-                { top: 14, left: 84, size: 19, opacity: 0.42, rot: 28 },
-                { top: 23, left: 48, size: 11, opacity: 0.16, rot: 45 },
-                { top: 31, left: 16, size: 18, opacity: 0.36, rot: 8 },
-                { top: 39, left: 76, size: 14, opacity: 0.24, rot: 33 },
-                { top: 49, left: 32, size: 21, opacity: 0.44, rot: 19 },
-                { top: 57, left: 89, size: 12, opacity: 0.18, rot: 52 },
-                { top: 65, left: 9, size: 15, opacity: 0.26, rot: 24 },
-                { top: 73, left: 61, size: 20, opacity: 0.38, rot: 10 },
-                { top: 82, left: 26, size: 12, opacity: 0.17, rot: 41 },
-                { top: 89, left: 81, size: 16, opacity: 0.30, rot: 16 },
-                { top: 94, left: 46, size: 13, opacity: 0.21, rot: 37 }
+                { top: 4, left: 10, size: 13, opacity: 0.22, rot: 12, drift: 9 },
+                { top: 8, left: 84, size: 19, opacity: 0.42, rot: 28, drift: -14 },
+                { top: 12, left: 48, size: 11, opacity: 0.16, rot: 45, drift: 6 },
+                { top: 16, left: 16, size: 18, opacity: 0.36, rot: 8, drift: 12 },
+                { top: 20, left: 76, size: 14, opacity: 0.24, rot: 33, drift: -9 },
+                { top: 24, left: 32, size: 21, opacity: 0.44, rot: 19, drift: 15 },
+                { top: 28, left: 89, size: 12, opacity: 0.18, rot: 52, drift: -7 },
+                { top: 32, left: 9, size: 15, opacity: 0.26, rot: 24, drift: 10 },
+                { top: 36, left: 61, size: 20, opacity: 0.38, rot: 10, drift: -13 },
+                { top: 40, left: 26, size: 12, opacity: 0.17, rot: 41, drift: 7 },
+                { top: 44, left: 81, size: 16, opacity: 0.30, rot: 16, drift: -11 },
+                { top: 48, left: 46, size: 13, opacity: 0.21, rot: 37, drift: 8 }
             ];
             const modalFlakes = [
-                { top: 8, left: 14, size: 16, opacity: 0.34, rot: 15 },
-                { top: 19, left: 82, size: 12, opacity: 0.20, rot: 38 },
-                { top: 38, left: 22, size: 11, opacity: 0.16, rot: 24 },
-                { top: 47, left: 78, size: 19, opacity: 0.40, rot: 9 },
-                { top: 66, left: 12, size: 14, opacity: 0.25, rot: 47 },
-                { top: 76, left: 68, size: 13, opacity: 0.22, rot: 31 },
-                { top: 88, left: 36, size: 17, opacity: 0.35, rot: 18 }
+                { top: 6, left: 14, size: 16, opacity: 0.34, rot: 15, drift: 10 },
+                { top: 12, left: 82, size: 12, opacity: 0.20, rot: 38, drift: -8 },
+                { top: 18, left: 22, size: 11, opacity: 0.16, rot: 24, drift: 6 },
+                { top: 24, left: 78, size: 19, opacity: 0.40, rot: 9, drift: -12 },
+                { top: 30, left: 12, size: 14, opacity: 0.25, rot: 47, drift: 9 },
+                { top: 36, left: 68, size: 13, opacity: 0.22, rot: 31, drift: -8 },
+                { top: 42, left: 36, size: 17, opacity: 0.35, rot: 18, drift: 11 }
             ];
             renderSnowflakes('global-snow-layer', globalFlakes);
             renderSnowflakes('modal-snow-layer', modalFlakes);
