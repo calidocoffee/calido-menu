@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-myL6penpuYl6NhuImU2epkW8Snie350YOt/0hajemlw='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-O5a0D958VQhXbf2wpXjT1653KAkRbVh96znG0zJJ8Hg='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
 <title>Calido Coffee</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
@@ -111,6 +111,35 @@ select{width:100%;padding:10px;border-radius:8px;border:1px solid #ccc;margin-to
 #fallback-main{position:fixed;z-index:1500;bottom:calc(12px + var(--safe-bottom));left:15px;right:15px;width:calc(100% - 30px);box-shadow:0 3px 12px #0002}
 #app-notice{margin-bottom:12px;white-space:pre-wrap}
 button:disabled{opacity:.55;cursor:not-allowed}
+
+/* Calido: контрастная тёмная тема. Светлая тема не переопределяется. */
+:root[data-calido-theme="dark"] {
+  --calido-surface:#1c1c1e;
+  --calido-control:#303034;
+  --calido-line:#353538;
+  --calido-muted:#ababaf;
+}
+:root[data-calido-theme="dark"] :is(.grid-card,.schedule-banner:not(.closed-alert),.kbju-box,.mod-row,.checkout-block,.profile-card,.profile-nav-btn,.review-btn,.empty-hint,.top-circle-btn,.cat-btn:not(.active),.chip:not(.active),.fav-toggle-btn) {
+  background-color:var(--calido-surface);
+  box-shadow:inset 0 0 0 1px var(--calido-line);
+}
+:root[data-calido-theme="dark"] :is(.grid-open-btn:not(.in-cart):not(.disabled-btn),.open-btn:not(.in-cart):not(.disabled-btn),.ctrl-btn:not(.plus),select,.modal-close) {
+  background-color:var(--calido-control);
+  color:#fff;
+}
+:root[data-calido-theme="dark"] :is(.grid-open-btn.disabled-btn,.open-btn.disabled-btn) {
+  background-color:#27272a;
+  color:#ababaf;
+}
+:root[data-calido-theme="dark"] :is(.item,.cart-item) {border-bottom-color:var(--calido-line)}
+:root[data-calido-theme="dark"] :is(.top-circle-btn,select,.ctrl-btn:not(.plus)) {border-color:#48484c}
+:root[data-calido-theme="dark"] :is(.grid-card-desc,.item-desc,.modal-desc,.kbju-box,.mod-row-sub,.cart-item-price,.profile-nav-right,.profile-card-header,.empty-hint,.prep-time-hint,.live-order-sub,.schedule-banner:not(.closed-alert)) {color:var(--calido-muted)}
+:root[data-calido-theme="dark"] :is(.cat-btn.active,.chip.active,.grid-open-btn.in-cart,.open-btn.in-cart,.ctrl-btn.plus,.add-modal-btn,.profile-tips-btn,.action-small-btn) {box-shadow:inset 0 0 0 1px #72544c}
+:root[data-calido-theme="dark"] .live-order-card:not(.ready) {background-color:#241b19;border-color:#72544c}
+:root[data-calido-theme="dark"] .live-order-card.ready {background-color:#17251c}
+:root[data-calido-theme="dark"] .schedule-banner.closed-alert {background-color:#29191a;color:#ff8585}
+:root[data-calido-theme="dark"] :is(.cart-stop-warn,.remove-small-btn,#debug-status) {color:#ff8585}
+:root[data-calido-theme="dark"] .fixed-top-header {box-shadow:0 6px 12px -6px #000,inset 0 -1px 0 var(--calido-line)}
 </style>
 </head>
 <body>
@@ -171,6 +200,22 @@ function btn(cls,text,fn){const n=el('button',cls,text);n.type='button';n.addEve
 function clear(n){n.replaceChildren();return n;}
 function alertUser(message,callback){const s=String(message).slice(0,240);try{if(tg&&typeof tg.showAlert==='function'){tg.showAlert(s,callback);return;}}catch(_){}window.alert(s);if(callback)callback();}
 function tgCall(fn){try{return fn();}catch(_){return undefined;}}
+
+// Тема Telegram приоритетнее системной темы; переключение без перезагрузки.
+function syncCalidoTheme(){
+    const scheme=tgCall(()=>tg.colorScheme);
+    const dark=scheme==='dark'||(scheme!=='light'&&typeof window.matchMedia==='function'&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.calidoTheme=dark?'dark':'light';
+}
+function bindCalidoTheme(){
+    syncCalidoTheme();
+    if(tg&&typeof tg.onEvent==='function')tgCall(()=>tg.onEvent('themeChanged',syncCalidoTheme));
+    if(typeof window.matchMedia==='function'){
+        const media=window.matchMedia('(prefers-color-scheme: dark)');
+        if(typeof media.addEventListener==='function')media.addEventListener('change',syncCalidoTheme);
+        else if(typeof media.addListener==='function')media.addListener(syncCalidoTheme);
+    }
+}
 function notice(message){const n=$('app-notice');n.textContent=message||'';n.hidden=!message;}
 function debug(message){$('debug-status').textContent=message||'';}
 function showFatal(message){critical=true;$('fatal-text').textContent=message;$('fatal').hidden=false;tgCall(()=>tg.MainButton.hide());$('fallback-main').hidden=true;stopTimers();}
@@ -406,7 +451,7 @@ function bindUI(){
     setInterval(()=>{if(!document.hidden&&!critical){updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();updateMainButton();}},60000);
 }
 async function resume(){stopTimers();if(authExpired){notice('Сессия истекла. Откройте меню заново.');return;}await Promise.all([loadMenu(),fetchStopList()]);if(!sessionToken)await authorize();if(sessionToken)await fetchStatus();scheduleStop();scheduleMenu();scheduleStatus();updateMainButton();}
-async function init(){bindUI();initSnow();syncViewToggle();loadCachedMenu();if(catalog)renderCurrent();
+async function init(){bindCalidoTheme();bindUI();initSnow();syncViewToggle();loadCachedMenu();if(catalog)renderCurrent();
     if(!tg||typeof tg.ready!=='function'){showFatal('Не удалось загрузить Telegram SDK. Проверьте интернет и откройте меню через Telegram.');return;}
     tgCall(()=>tg.ready());tgCall(()=>tg.expand());if(typeof tg.requestFullscreen==='function')tgCall(()=>tg.requestFullscreen());if(tg.MainButton&&typeof tg.MainButton.onClick==='function')tgCall(()=>tg.MainButton.onClick(mainClick));showRecovered();
     await Promise.all([loadMenu(),authorize(),fetchStopList()]);if(user&&catalog&&!storageLoaded)loadStorageData();if(!catalog)notice('Меню недоступно. Попробуйте открыть его снова после восстановления сервера.');if(sessionToken)await fetchStatus();renderCurrent();scheduleStop();scheduleMenu();scheduleStatus();requestAnimationFrame(syncHeader);
