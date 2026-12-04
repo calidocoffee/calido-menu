@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Calido Coffee 2.0.5 — backend. Python 3.10+; PostgreSQL; one polling instance.
+"""Calido Coffee 2.1.0 — backend. Python 3.10+; PostgreSQL; one polling instance.
 Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, psycopg2, waitress.
 No automatic refunds or payment creation via the direct YooKassa API.
 """
@@ -51,7 +51,7 @@ ORDERS_ENABLED = os.environ.get('ORDERS_ENABLED', '1') == '1'
 # Trust Railway's documented X-Real-IP only when exclusively behind Railway's public proxy.
 TRUST_RAILWAY_PROXY = os.environ.get('TRUST_RAILWAY_PROXY', '1' if os.environ.get('RAILWAY_PROJECT_ID') else '0') == '1'
 # Увеличивайте версию при публикации нового index.html (после успешной GitHub Pages).
-MINI_APP_VERSION = '37'
+MINI_APP_VERSION = '38'
 MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=' + MINI_APP_VERSION
 FRONTEND_ORIGIN = 'https://calidocoffee.github.io'
 SARATOV_TZ = timezone(timedelta(hours=4))
@@ -63,9 +63,16 @@ AUTH_MAX_AGE = 900
 SESSION_IDLE = 7200
 SESSION_MAX = 43200
 STOPLIST_CACHE_TTL = 10
-RECONCILE_INTERVAL = 300
+RECONCILE_INTERVAL = 600
 SYSTEM_ALERT_INTERVAL = 6 * 3600
 POLL_LOCK_RETRY = 3
+OUTBOX_IDLE_STEPS = (2,5,10,20,30)
+SCHEDULER_IDLE = 15
+OUTBOX_WAKE = threading.Event()
+SCHEDULER_WAKE = threading.Event()
+DISK_FAULT = threading.Event()
+TX_EVENTS = threading.local()
+STORAGE_FRESH = 3600
 # Stable per bot ID, including across token rotations; separate from existing transaction locks.
 POLL_LOCK_KEY = int.from_bytes(hashlib.sha256(('calido-poll-v1:'+TOKEN.split(':',1)[0]).encode()).digest()[:8], 'big', signed=True)
 # === ЛИМИТЫ ЗАКАЗА: единицы, рубли ===
@@ -601,6 +608,7 @@ def report_error(area, exc=None):
         code = getattr(exc, 'error_code', None)
         if type(code) is int and 100 <= code <= 599:
             typ += f' HTTP {code}'
+    if getattr(exc,'pgcode',None)=='53100': DISK_FAULT.set()
     with err_lock:
         errors.append((time.time(), area[:80], typ[:80]))
     log.warning('%s: %s', area, typ)
@@ -639,6 +647,8 @@ def init_pool():
 
 @contextmanager
 def db_conn(http=False, migration=False):
+    previous_wake = getattr(TX_EVENTS,'queued',False)
+    TX_EVENTS.queued = False
     reserved = False
     acquired = False
     conn = None
@@ -667,7 +677,11 @@ def db_conn(http=False, migration=False):
                 if attempt: raise
         yield conn
         conn.commit()
+        if TX_EVENTS.queued:
+            OUTBOX_WAKE.set()
+            SCHEDULER_WAKE.set()
     except BaseException as e:
+        if getattr(e,'pgcode',None)=='53100': DISK_FAULT.set()
         if conn is not None:
             try: conn.rollback()
             except Exception: broken = True
@@ -680,6 +694,7 @@ def db_conn(http=False, migration=False):
         finally:
             if acquired: db_slots.release()
             if reserved: http_db_slots.release()
+            TX_EVENTS.queued = previous_wake
 
 def init_db():
     with db_conn(migration=True) as conn, conn.cursor() as cur:
@@ -827,25 +842,29 @@ def verify_init_data(value):
     except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
         raise AuthError('Недействительная авторизация. Откройте меню заново.',reason) from None
 
-def session_user():
+def session_user(cur=None):
     raw=request.headers.get('X-Calido-Session','')
     if not raw: raise AuthError('Сессия истекла. Откройте меню заново.','session_header_missing')
     if not re.fullmatch(r'[A-Za-z0-9_-]{40,100}',raw):
         raise AuthError('Сессия истекла. Откройте меню заново.','session_token_format')
     if not take_rate(('session_ip',client_ip()),300): raise Busy('Слишком много запросов.')
     now=time.time(); th=sha(raw)
-    with db_conn(http=True) as conn, conn.cursor() as cur:
-        cur.execute('SELECT * FROM sessions WHERE token_hash=%s',(th,))
-        row=cur.fetchone()
-        reason=None
-        if not row: reason='session_unknown'
-        elif row['revoked']: reason='session_revoked'
-        elif row['expires_at']<=now: reason='session_max_age'
-        elif row['last_seen']<=now-SESSION_IDLE: reason='session_idle'
-        if reason: raise AuthError('Сессия истекла. Откройте меню заново.',reason)
-        if now-row['last_seen']>=60:
-            cur.execute('UPDATE sessions SET last_seen=%s WHERE token_hash=%s AND revoked=FALSE',(now,th))
-        return row['user_json']
+    if cur is not None: return session_user_from_db(cur,th,now)
+    with db_conn(http=True) as conn, conn.cursor() as c:
+        return session_user_from_db(c,th,now)
+
+def session_user_from_db(cur,th,now):
+    cur.execute('SELECT * FROM sessions WHERE token_hash=%s',(th,))
+    row=cur.fetchone()
+    reason=None
+    if not row: reason='session_unknown'
+    elif row['revoked']: reason='session_revoked'
+    elif row['expires_at']<=now: reason='session_max_age'
+    elif row['last_seen']<=now-SESSION_IDLE: reason='session_idle'
+    if reason: raise AuthError('Сессия истекла. Откройте меню заново.',reason)
+    if now-row['last_seen']>=60:
+        cur.execute('UPDATE sessions SET last_seen=%s WHERE token_hash=%s AND revoked=FALSE',(now,th))
+    return row['user_json']
 
 # === СТОП-ЛИСТ ===
 stop_lock=threading.Lock()
@@ -1010,6 +1029,7 @@ def enqueue(cur, group, chat, kind, text, order_key=None, ready=False, when=None
         cur.execute('''INSERT INTO notification_outbox(event_key,order_key,group_key,part,chat_id,kind,body,ready_button,created_at,available_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING''',
             (f'{group}:{n}',order_key,group,n,chat,kind,body,ready and n==len(parts),now,now if when is None else when))
+        if cur.rowcount: TX_EVENTS.queued = True
 
 def admin_notice(cur, group, text, order_key=None): enqueue(cur,group,ADMIN_ID,'admin',text,order_key)
 
@@ -1071,14 +1091,114 @@ def deliver_notification(row):
                 bot.edit_message_text(old['body']+'\n\n➡️ Время приготовления наступило. См. напоминание с тем же номером заказа.',old['chat_id'],old['telegram_message_id'])
         except Exception as exc: report_error('edit_preorder',exc)
 
+def next_notification_wait(cap):
+    now=time.time()
+    with db_conn() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT min(GREATEST(n.available_at,COALESCE(n.lease_until,0))) AS due
+          FROM notification_outbox n WHERE n.delivered_at IS NULL AND n.terminal=FALSE
+          AND NOT EXISTS (SELECT 1 FROM notification_outbox p WHERE p.group_key=n.group_key AND p.part<n.part AND p.delivered_at IS NULL AND p.terminal=FALSE)""")
+        due=cur.fetchone()['due']
+    return cap if due is None else min(cap,max(1.,due-now))
+
 def outbox_loop():
+    idle=0
     while True:
+        OUTBOX_WAKE.clear() # clear BEFORE querying so a concurrent commit is not lost
         try:
             heartbeat('outbox'); row=claim_notification()
-            if row: deliver_notification(row); time.sleep(.15)
-            else: time.sleep(2)
+            if row:
+                idle=0; deliver_notification(row); time.sleep(.15)
+            else:
+                cap=OUTBOX_IDLE_STEPS[min(idle,len(OUTBOX_IDLE_STEPS)-1)]
+                idle+=1; OUTBOX_WAKE.wait(next_notification_wait(cap))
         except Exception as e:
-            report_error('outbox',e); time.sleep(5)
+            report_error('outbox',e); OUTBOX_WAKE.wait(5)
+
+# === STORAGE: exact volume readings supplied by administrator, never inferred from DB size ===
+def meta_read(cur,key,default=None):
+    cur.execute('SELECT value FROM calido_meta WHERE key=%s',(key,)); row=cur.fetchone()
+    return row['value'] if row else default
+
+def meta_write(cur,key,value):
+    cur.execute('INSERT INTO calido_meta(key,value) VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',(key,str(value)))
+
+def storage_sample(cur):
+    try:
+        d=json.loads(meta_read(cur,'storage_volume','null'))
+        if not isinstance(d,dict) or not 0<=d['used']<=d['total'] or d['total']<=0: return None
+        return d
+    except (ValueError,TypeError,KeyError): return None
+
+def storage_locked(cur):
+    return DISK_FAULT.is_set() or meta_read(cur,'storage_block','0')=='1'
+
+def accepting_orders(cur=None):
+    if not ORDERS_ENABLED or DISK_FAULT.is_set(): return False
+    if cur is not None:
+        cur.execute('SELECT pg_advisory_xact_lock_shared(614321780)')
+        return not storage_locked(cur)
+    try:
+        with db_conn(http=True) as conn,conn.cursor() as c: return not storage_locked(c)
+    except (Busy,psycopg2.Error,OSError): return False
+
+def wal_size(cur):
+    wal=None; cur.execute('SAVEPOINT wal_read')
+    try:
+        cur.execute("SELECT has_function_privilege(current_user,'pg_catalog.pg_ls_waldir()','EXECUTE') AS allowed")
+        if cur.fetchone()['allowed']:
+            cur.execute('SELECT COALESCE(sum(size),0) AS n FROM pg_ls_waldir()'); wal=cur.fetchone()['n']
+    except psycopg2.Error: cur.execute('ROLLBACK TO SAVEPOINT wal_read')
+    finally: cur.execute('RELEASE SAVEPOINT wal_read')
+    return wal
+
+def storage_report(cur,details=False):
+    cur.execute('SELECT pg_database_size(current_database()) AS n'); size=cur.fetchone()['n']
+    wal=wal_size(cur)
+    sample=storage_sample(cur)
+    text=f'База: {size/1e6:.2f} МБ (не размер тома)\nWAL: '+(f'{wal/1e6:.2f} МБ' if wal is not None else 'нет доступа')
+    if sample:
+        age=max(0,time.time()-sample['at']); pct=100*sample['used']/sample['total']
+        text+=f'\nТом Railway (ручной замер): {sample["used"]/1e6:.1f}/{sample["total"]/1e6:.1f} МБ ({pct:.1f}%), возраст {age/60:.0f} мин.'
+        if age>STORAGE_FRESH: text+=' — устарел'
+    else: text+='\nТом Railway: нет замера. Проверьте Metrics и введите /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ.'
+    text+='\nЗащита хранилища: '+('БЛОКИРОВКА' if storage_locked(cur) else 'не активирована')
+    backup=meta_read(cur,'backup_last')
+    try:
+        d=json.loads(backup or 'null'); age=max(0,time.time()-d['at'])/3600
+        text+=f'\nЛокальная копия: {age:.1f} ч назад, {d["bytes"]/1e6:.2f} МБ; архив проверен локальным скриптом.'
+    except (TypeError,ValueError,KeyError): text+='\nЛокальная копия: нет подтверждения.'
+    cleanup=meta_read(cur,'cleanup_last')
+    if cleanup: text+='\nПоследняя очистка: '+cleanup
+    if details:
+        cur.execute("""SELECT relname,pg_total_relation_size(relid) AS n FROM pg_stat_user_tables ORDER BY n DESC LIMIT 20""")
+        text+='\nТаблицы с индексами:\n'+'\n'.join(f'{r["relname"]}: {r["n"]/1e6:.3f} МБ' for r in cur.fetchall())
+    return text
+
+def storage_monitor(cur,now):
+    cur.execute('SELECT pg_advisory_xact_lock(614321780)')
+    cur.execute('SELECT pg_database_size(current_database()) AS bytes'); size=cur.fetchone()['bytes']; heartbeat('db_size',size)
+    heartbeat('wal_size',wal_size(cur))
+    monitor_condition(cur,'db_size',size>=400*1024*1024,'⚠️ Размер базы превысил 400 МиБ. Проверьте фактический том Railway.','✅ Размер базы ниже порога.',now)
+    if now-float(meta_read(cur,'storage_tables_at','0'))>=86400:
+        cur.execute('SELECT relname,pg_total_relation_size(relid) AS n FROM pg_stat_user_tables ORDER BY n DESC LIMIT 20')
+        meta_write(cur,'storage_tables',json.dumps([dict(r) for r in cur.fetchall()])); meta_write(cur,'storage_tables_at',now)
+    if DISK_FAULT.is_set():
+        cur.execute('SELECT pg_advisory_xact_lock(614321780)'); meta_write(cur,'storage_block','1')
+    sample=storage_sample(cur)
+    if sample and now-sample['at']<=STORAGE_FRESH:
+        pct=100*sample['used']/sample['total']
+        if pct>=95:
+            cur.execute('SELECT pg_advisory_xact_lock(614321780)'); meta_write(cur,'storage_block','1')
+        for threshold in (70,85,95):
+            monitor_condition(cur,'volume_'+str(threshold),pct>=threshold,f'⚠️ Том PostgreSQL достиг {threshold}% (ручной замер).',f'✅ Том ниже {threshold}%.',now)
+    monitor_condition(cur,'storage_block',storage_locked(cur),'🚨 Приём новых заказов заблокирован защитой хранилища. /storage','✅ Блокировка хранилища снята администратором.',now)
+    try: age=now-json.loads(meta_read(cur,'backup_last','null'))['at']
+    except (ValueError,TypeError,KeyError):
+        first=meta_read(cur,'backup_monitor_since')
+        if first is None: meta_write(cur,'backup_monitor_since',now); first=now
+        age=now-float(first)
+    for hours in (26,48,72):
+        monitor_condition(cur,'backup_'+str(hours),age>hours*3600,f'⚠️ Нет подтверждённой резервной копии более {hours} ч.','✅ Резервное копирование актуализировано.',now)
 
 # === API FLASK ===
 app=Flask(__name__)
@@ -1095,7 +1215,7 @@ def limits_before_request():
     if request.method=='OPTIONS': return None
     ip=client_ip(); path=request.path
     if not take_rate(('global_http',),900): return api_error('Сервер занят. Повторите позже.',429,'rate_limit')
-    lim={'/stoplist':60,'/menu':60,'/session':60,'/create_order':120,'/order_status':180,'/payment_status':180}.get(path,120)
+    lim={'/stoplist':60,'/menu':60,'/session':60,'/create_order':120,'/order_status':180,'/payment_status':180,'/sync':180}.get(path,120)
     if not take_rate(('ip',path,ip),lim): return api_error('Слишком много запросов. Корзина сохранена.',429,'rate_limit')
     return None
 
@@ -1132,25 +1252,35 @@ def index(): return 'Calido Server is running!',200
 
 @app.route('/menu',methods=['GET'])
 def menu_api():
-    return jsonify(ok=True,catalog=CATALOG,catalog_version=CATALOG_VERSION,server_time=time.time(),orders_enabled=ORDERS_ENABLED)
+    return jsonify(ok=True,catalog=CATALOG,catalog_version=CATALOG_VERSION,server_time=time.time(),orders_enabled=accepting_orders())
 
 @app.route('/stoplist',methods=['GET'])
 def stoplist_api():
-    return jsonify(ok=True,stoplist=sorted(cached_stoplist()),server_time=time.time(),orders_enabled=ORDERS_ENABLED)
+    return jsonify(ok=True,stoplist=sorted(cached_stoplist()),server_time=time.time(),orders_enabled=accepting_orders())
 
 @app.route('/session',methods=['POST'])
 def create_session():
     user,ih=verify_init_data(request.headers.get('X-Telegram-Init-Data',''))
     if not take_rate(('auth_user',user['id']),8): return api_error('Слишком много попыток авторизации.',429,'rate_limit')
-    raw=secrets.token_urlsafe(36); now=time.time()
+    data=request.get_json(silent=True)
+    if data is None: data={}
+    if not isinstance(data,dict): raise BadRequest('Некорректная авторизация.')
+    supplied=data.get('retry_token')
+    if supplied is not None and (not isinstance(supplied,str) or not re.fullmatch(r'[0-9a-f]{64}',supplied)):
+        raise BadRequest('Некорректный токен авторизации.')
+    raw=supplied or secrets.token_urlsafe(36); now=time.time(); expires=now+SESSION_MAX
     with db_conn(http=True) as conn, conn.cursor() as cur:
         cur.execute('''INSERT INTO sessions(token_hash,init_hash,chat_id,user_json,created_at,last_seen,expires_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(init_hash) DO NOTHING RETURNING token_hash''',
             (sha(raw),ih,user['id'],Json(user),now,now,now+SESSION_MAX))
-        if not cur.fetchone(): raise AuthError('Данные открытия меню уже использованы. Закройте меню и откройте заново.','init_reused')
+        if not cur.fetchone():
+            cur.execute('SELECT * FROM sessions WHERE init_hash=%s FOR UPDATE',(ih,)); old=cur.fetchone()
+            if not (supplied and old and hmac.compare_digest(old['token_hash'],sha(raw)) and old['chat_id']==user['id'] and not old['revoked'] and old['expires_at']>now and old['last_seen']>now-SESSION_IDLE):
+                raise AuthError('Данные открытия меню уже использованы. Закройте меню и откройте заново.','init_reused')
+            expires=old['expires_at']
     if take_rate(('auth_diag','created'),6,60):
         log.info('auth_session_created')
-    return jsonify(ok=True,token=raw,user=user,expires_at=now+SESSION_MAX,server_time=now)
+    return jsonify(ok=True,token=raw,user=user,expires_at=expires,server_time=now)
 
 @app.route('/session/logout',methods=['POST'])
 def logout_session():
@@ -1203,13 +1333,13 @@ def create_order():
                 if row['request_hash']!=fingerprint: raise Conflict('Эта операция уже относится к другой корзине.')
                 if row['status']!='pending' or row['invoice_link'] or now-row['created_at']>=INVOICE_TTL:
                     return order_result(row)
-                if not ORDERS_ENABLED: raise Busy('Приём новых заказов временно приостановлен.')
+                if not accepting_orders(cur): raise Busy('Приём новых заказов временно приостановлен.')
                 cur.execute("SELECT 1 FROM orders WHERE chat_id=%s AND status='payment_processing' LIMIT 1",(uid,))
                 if cur.fetchone(): return api_error('Предыдущий платёж ещё обрабатывается.',409,'payment_processing')
                 if row.get('invoice_lease') and row['invoice_lease']>now: return api_error('Счёт создаётся. Повторите запрос чуть позже.',409,'invoice_creating')
                 cur.execute('UPDATE orders SET invoice_lease=%s,invoice_claim=%s WHERE order_key=%s',(now+35,claim,row['order_key']))
             else:
-                if not ORDERS_ENABLED: raise Busy('Приём новых заказов временно приостановлен.')
+                if not accepting_orders(cur): raise Busy('Приём новых заказов временно приостановлен.')
                 cur.execute("SELECT order_key FROM orders WHERE chat_id=%s AND status='payment_processing' LIMIT 1",(uid,))
                 if cur.fetchone(): return api_error('Предыдущий платёж ещё обрабатывается. Проверьте статус или обратитесь к администратору.',409,'payment_processing')
                 if data.get('catalog_version')!=CATALOG_VERSION: return api_error('Меню изменилось. Проверьте корзину перед оплатой.',409,'catalog_changed')
@@ -1276,15 +1406,34 @@ def payment_status():
     if result is not None: result['review_resolved']=reviewed
     return jsonify(ok=True,order=result,server_time=time.time())
 
+def status_data(uid,now,cur=None):
+    if cur is None:
+        with db_conn(http=True) as conn,conn.cursor() as c: return status_data(uid,now,c)
+    cur.execute('''SELECT * FROM orders WHERE chat_id=%s AND status IN ('scheduled','cooking','ready')
+        AND customer_received_at IS NULL AND paid_at>%s AND (status<>'ready' OR ready_at>%s) ORDER BY paid_at DESC LIMIT 1''',(uid,now-43200,now-2700)); row=cur.fetchone()
+    cur.execute("SELECT order_key,order_no,status,total_sum,operation_id FROM orders WHERE chat_id=%s AND status='payment_processing' ORDER BY processing_at DESC LIMIT 1",(uid,)); processing=cur.fetchone()
+    return dict(active_order=order_public(row) if row else None,processing=dict(processing) if processing else None)
+
 @app.route('/order_status',methods=['GET'])
 def order_status():
     user=session_user(); uid=user['id']; now=time.time()
     if not take_rate(('status',uid),20): return api_error('Слишком много запросов.',429,'rate_limit')
-    with db_conn(http=True) as conn,conn.cursor() as cur:
-        cur.execute('''SELECT * FROM orders WHERE chat_id=%s AND status IN ('scheduled','cooking','ready')
-            AND customer_received_at IS NULL AND paid_at>%s AND (status<>'ready' OR ready_at>%s) ORDER BY paid_at DESC LIMIT 1''',(uid,now-43200,now-2700)); row=cur.fetchone()
-        cur.execute("SELECT order_key,order_no,status,total_sum,operation_id FROM orders WHERE chat_id=%s AND status='payment_processing' ORDER BY processing_at DESC LIMIT 1",(uid,)); processing=cur.fetchone()
-    return jsonify(ok=True,active_order=order_public(row) if row else None,processing=dict(processing) if processing else None,server_time=now)
+    return jsonify(ok=True,server_time=now,**status_data(uid,now))
+
+@app.route('/sync',methods=['GET'])
+def sync_api():
+    now=time.time(); data=dict(ok=True,server_time=now,catalog_version=CATALOG_VERSION)
+    if request.args.get('version')!=CATALOG_VERSION: data['catalog']=CATALOG
+    if request.args.get('status')=='1':
+        # One DB checkout for session verification, order status and storage flag.
+        with db_conn(http=True) as conn,conn.cursor() as cur:
+            uid=session_user(cur)['id']
+            if not take_rate(('status',uid),20): return api_error('Слишком много запросов.',429,'rate_limit')
+            data.update(status_data(uid,now,cur))
+            data['orders_enabled']=ORDERS_ENABLED and not storage_locked(cur)
+    else: data['orders_enabled']=accepting_orders()
+    if request.args.get('stop')=='1': data['stoplist']=sorted(cached_stoplist())
+    return jsonify(**data)
 
 @app.route('/order_received',methods=['POST'])
 def order_received():
@@ -1329,6 +1478,7 @@ def checkout(query):
             if o['status']=='payment_processing' and o['precheckout_id']==query.id:
                 ok=True  # A redelivered *same* query may need the same answer.
             else:
+                if not accepting_orders(cur): raise BadRequest('Приём новых заказов временно приостановлен.')
                 if o['status']!='pending' or now-o['created_at']>=INVOICE_TTL: raise BadRequest('Счёт устарел или уже обрабатывается. Оформите заказ заново.')
                 cur.execute("SELECT 1 FROM orders WHERE chat_id=%s AND status='payment_processing' AND order_key<>%s LIMIT 1",(uid,key))
                 if cur.fetchone(): raise BadRequest('Предыдущий платёж ещё обрабатывается.')
@@ -1430,6 +1580,7 @@ def record_successful_payment(message):
 def scheduler_loop():
     last_cleanup=0
     while True:
+        SCHEDULER_WAKE.clear(); wait=5
         try:
             now=time.time(); heartbeat('scheduler')
             with db_conn() as conn,conn.cursor() as cur:
@@ -1452,9 +1603,13 @@ def scheduler_loop():
                         DELETE FROM order_events WHERE order_key IN (SELECT order_key FROM removed)""",(now-UNPAID_RETENTION,))
                     cur.execute('DELETE FROM sessions WHERE expires_at<%s',(now,))
                     # Retain hashes until the session expiration (prevents replay); old technical traces have separate retention.
+                cur.execute("SELECT min(remind_at) AS due FROM orders WHERE status='scheduled'"); due=cur.fetchone()['due']
             if now-last_cleanup>=30: last_cleanup=now
+            wait=min(SCHEDULER_IDLE,max(.15,last_cleanup+30-time.time()))
+            if due is not None:
+                remaining=due-time.time(); wait=min(wait,max(.15,remaining),5 if remaining<=15 else SCHEDULER_IDLE)
         except Exception as e: report_error('scheduler',e)
-        time.sleep(5)
+        SCHEDULER_WAKE.wait(wait)
 
 # === ЮKASSA: READ-ONLY СВЕРКА (никаких автоматических списаний/возвратов) ===
 reconcile_lock=threading.Lock()
@@ -1617,6 +1772,32 @@ def monitor_condition(cur,key,active,problem,recovery,now):
 # Direct, rate-limited fallback when PostgreSQL itself is unavailable.
 last_db_alert=0.
 
+def cleanup_due(now,last):
+    t=saratov_now(now); cutoff=t.replace(hour=3,minute=0,second=0,microsecond=0)
+    if t<cutoff: cutoff-=timedelta(days=1)
+    return last!=cutoff.date().isoformat(),cutoff.date().isoformat()
+
+def cleanup_batch(now):
+    with db_conn() as conn,conn.cursor() as cur:
+        cur.execute('SELECT pg_try_advisory_xact_lock(614321779) AS ok')
+        if not cur.fetchone()['ok']: return
+        due,day=cleanup_due(now,meta_read(cur,'cleanup_day'))
+        if not due: return
+        cur.execute("""WITH chosen AS (SELECT n.id FROM notification_outbox n
+          LEFT JOIN orders o ON o.order_key=n.order_key
+          WHERE n.delivered_at<%s AND n.body<>'' AND ((n.order_key IS NULL AND n.kind='admin' AND (n.group_key LIKE 'monitor:%%' OR n.group_key LIKE 'recovered:%%')) OR
+             (n.kind IN ('client','barista','reminder') AND o.status='ready' AND o.ready_at<%s AND NOT EXISTS
+               (SELECT 1 FROM payments p WHERE p.order_key=o.order_key AND p.status IN ('review','unmatched') AND p.resolved_at IS NULL)))
+          ORDER BY n.id LIMIT 100 FOR UPDATE OF n SKIP LOCKED)
+          UPDATE notification_outbox n SET body='', last_error=NULL FROM chosen WHERE n.id=chosen.id""",(now-30*86400,now-30*86400))
+        count=cur.rowcount
+        total=int(meta_read(cur,'cleanup_count','0'))+count
+        meta_write(cur,'cleanup_count',total)
+        if count<100:
+            meta_write(cur,'cleanup_day',day); meta_write(cur,'cleanup_last',saratov_now(now).strftime('%d.%m.%Y %H:%M')+f'; компактных записей: {total}')
+            meta_write(cur,'cleanup_count','0')
+        return count
+
 def monitor_loop():
     global last_db_alert
     last_size=0.
@@ -1653,12 +1834,14 @@ def monitor_loop():
                 if batch: cur.executemany('INSERT INTO technical_errors(created_at,area,kind) VALUES (%s,%s,%s)',batch)
                 cur.execute('DELETE FROM technical_errors WHERE created_at<%s',(now-7*86400,))
                 cur.execute('DELETE FROM technical_errors WHERE id IN (SELECT id FROM technical_errors ORDER BY id DESC OFFSET 1000)')
-                if now-last_size>=86400:
-                    cur.execute('SELECT pg_database_size(current_database()) AS bytes'); size=cur.fetchone()['bytes']; heartbeat('db_size',size); last_size=now
-                    monitor_condition(cur,'db_size',size>=400*1024*1024,'⚠️ База данных превысила 400 МБ. Проверьте объём хранилища Railway.','✅ Размер базы снова ниже порога.',now)
-                    # Sent customer/technical messages may be pruned; paid orders and payment journal are retained.
-                    cur.execute("DELETE FROM notification_outbox WHERE kind='client' AND (delivered_at IS NOT NULL OR terminal=TRUE) AND created_at<%s",(now-30*86400,))
-                    cur.execute("DELETE FROM notification_outbox WHERE kind='admin' AND delivered_at IS NOT NULL AND created_at<%s AND group_key LIKE 'monitor:%%'",(now-30*86400,))
+            if now-last_size>=3600 or DISK_FAULT.is_set():
+                with db_conn() as conn,conn.cursor() as cur:
+                    if now-last_size>=3600 or meta_read(cur,'storage_block','0')!='1': storage_monitor(cur,now)
+                if now-last_size>=3600: last_size=now
+            # Bound maintenance: one batch per monitor cycle; no long transaction.
+            for _ in range(5):
+                if cleanup_batch(now)!=100: break
+                time.sleep(1)
             if db_failed:
                 db_failed=False
                 with db_conn() as conn,conn.cursor() as cur: admin_notice(cur,'db-restored:'+str(int(now//60)),'✅ Соединение с PostgreSQL восстановлено.')
@@ -1739,6 +1922,7 @@ def current_technical_issues(snapshot, now, active_keys, financial_count, delaye
         issues.append('ЮKassa: нет актуальной успешной сверки')
     if snapshot.get('menu_sync_ok') is False: issues.append('Кнопка меню Telegram: синхронизация не подтверждена')
     if (snapshot['db_size'] >= 400*1024*1024 if snapshot['db_size'] is not None else 'db_size' in active_keys): issues.append('Размер базы: превышен порог мониторинга')
+    if 'storage_block' in active_keys or DISK_FAULT.is_set(): issues.append('Защита хранилища: приём новых заказов заблокирован (/storage)')
     if financial_count: issues.append(f'Финансовые операции на проверке: {financial_count} (/payment_issues)')
     if stuck_count: issues.append(f'Заказы с неопределённым или задержанным платежом: {stuck_count} (/payment_issues)')
     if delayed_count: issues.append(f'Просроченные уведомления бариста: {delayed_count} (/queue)')
@@ -1896,6 +2080,7 @@ ADMIN_HELP='''☕️ Calido Coffee — команды администратор
 /active_orders — восстановить карточки незавершённых заказов
 /ready НОМЕР — отметить оплаченный заказ готовым
 /health — диагностика
+/storage — хранилище; /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ; /storage resume ПОДТВЕРЖДАЮ
 /queue — очередь уведомлений
 /payments — онлайн-платежи за сегодня
 /payment_issues — аномалии и зависшие платежи
@@ -1910,7 +2095,7 @@ ADMIN_HELP='''☕️ Calido Coffee — команды администратор
 def admin_command(message,cmd,args):
     uid=message.from_user.id; chat=message.chat.id
     if not is_admin(uid,chat):
-        if cmd in ('stoplist','health','queue','payments','payment_issues','reconcile','errors','revoke_sessions','release_payment','resolve_payment'): denied_action(uid,cmd)
+        if cmd in ('stoplist','health','queue','payments','payment_issues','reconcile','errors','revoke_sessions','release_payment','resolve_payment','storage'): denied_action(uid,cmd)
         return
     now=time.time()
     if cmd=='help': send_text(chat,ADMIN_HELP); return
@@ -1922,6 +2107,25 @@ def admin_command(message,cmd,args):
     with db_conn() as conn,conn.cursor() as cur:
         if cmd=='stoplist':
             stopped=strict_stoplist(cur); text=f'🛑 Управление стоп-листом\nСейчас в стопе позиций: {len(stopped)}\n\nВыберите категорию:'; markup=stop_main_markup()
+        elif cmd=='storage':
+            bits=args.split()
+            if not bits: text=storage_report(cur,True)
+            elif len(bits)==3 and bits[0]=='volume':
+                cur.execute('SELECT pg_advisory_xact_lock(614321780)')
+                try:
+                    used,total=(int(Decimal(x)*1000000) for x in bits[1:]); assert 0<=used<=total<=10**12 and total>0
+                except (ValueError,InvalidOperation,OverflowError,AssertionError): text='Использование: /storage volume 64 500 (МБ, как в Railway Metrics)'
+                else:
+                    meta_write(cur,'storage_volume',json.dumps(dict(used=used,total=total,at=now)))
+                    if used*100>=95*total: meta_write(cur,'storage_block','1')
+                    audit(cur,uid,'storage_volume',f'{used}/{total}'); storage_monitor(cur,now); text=storage_report(cur,True)
+            elif bits==['resume','ПОДТВЕРЖДАЮ']:
+                cur.execute('SELECT pg_advisory_xact_lock(614321780)')
+                sample=storage_sample(cur)
+                if not sample or now-sample['at']>STORAGE_FRESH or sample['used']*100>=85*sample['total']: text='Нужен свежий фактический замер тома ниже 85%. /storage volume ИСПОЛЬЗОВАНО ВСЕГО'
+                else:
+                    DISK_FAULT.clear(); meta_write(cur,'storage_block','0'); audit(cur,uid,'storage_resume'); text='Блокировка снята после подтверждения. Другие ограничения сохраняются.'
+            else: text='Использование: /storage, /storage volume ИСПОЛЬЗОВАНО ВСЕГО, /storage resume ПОДТВЕРЖДАЮ'
         elif cmd=='health':
             s=status_snapshot(); cur.execute('SELECT pg_database_size(current_database()) AS n'); size=cur.fetchone()['n']
             cur.execute('SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE'); q=cur.fetchone()['n']
@@ -1939,7 +2143,8 @@ def admin_command(message,cmd,args):
                 f'Планировщик: {"работает" if now-s["scheduler"]<30 else "нет сигнала"}\nОчередь: {q}\n'
                 f'ЮKassa: {"OK" if provider_enabled() and s["reconcile_ok"] and now-s["reconcile"]<=900 else "не проверена / ошибка / ручной режим"}\nПроблемные платежи: {issues}\n'
                 f'База: {size/1024/1024:.2f} МБ\nRAM процесса: {mem}\nСоединения: {connections}/{DB_MAX}\n'
-                f'Время работы: {int((now-STARTED)/60)} мин.\nПриём новых заказов: {"включён" if ORDERS_ENABLED else "приостановлен"}')
+                f'Время работы: {int((now-STARTED)/60)} мин.\nПриём новых заказов: {"включён" if accepting_orders(cur) else "приостановлен"}')
+            text+='\n\n'+storage_report(cur)
         elif cmd=='queue':
             cur.execute('''SELECT kind,count(*) AS n,min(created_at) AS oldest FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE GROUP BY kind ORDER BY kind'''); rows=cur.fetchall()
             text='Очередь уведомлений:\n'+('\n'.join(f'{r["kind"]}: {r["n"]} (старейшее {int((now-r["oldest"])/60)} мин.)' for r in rows) or 'Пусто.')
