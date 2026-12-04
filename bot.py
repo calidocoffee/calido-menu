@@ -602,7 +602,10 @@ def report_error(area, exc=None):
 class Busy(Exception): pass
 class BadRequest(Exception): pass
 class Conflict(Exception): pass
-class AuthError(Exception): pass
+class AuthError(Exception):
+    def __init__(self, message, reason='unspecified'):
+        super().__init__(message)
+        self.reason = reason
 
 db_pool = None
 pool_lock = threading.Lock()
@@ -790,32 +793,49 @@ def client_ip():
     except ValueError: return request.remote_addr or 'unknown'
 
 def verify_init_data(value):
-    if not isinstance(value,str) or not value or len(value)>12000: raise AuthError('Откройте меню заново через Telegram.')
+    if not isinstance(value,str) or not value:
+        raise AuthError('Откройте меню заново через Telegram.','init_missing')
+    if len(value)>12000:
+        raise AuthError('Недействительная авторизация. Откройте меню заново.','init_too_long')
+    reason='init_malformed'
     try:
         pairs=parse_qsl(value,keep_blank_values=True,strict_parsing=True,max_num_fields=40)
         if len(pairs)!=len(dict(pairs)): raise ValueError()
         parsed=dict(pairs); received=parsed.pop('hash')
         auth_date=int(parsed['auth_date']); now=time.time()
-        if not re.fullmatch(r'[0-9a-f]{64}',received) or now-auth_date>AUTH_MAX_AGE or auth_date-now>30: raise ValueError()
+        if not re.fullmatch(r'[0-9a-f]{64}',received): raise ValueError()
+        if now-auth_date>AUTH_MAX_AGE:
+            reason='init_too_old'; raise ValueError()
+        if auth_date-now>30:
+            reason='init_in_future'; raise ValueError()
         check='\n'.join(f'{k}={v}' for k,v in sorted(parsed.items()))
         key=hmac.new(b'WebAppData',TOKEN.encode(),hashlib.sha256).digest()
-        if not hmac.compare_digest(received,hmac.new(key,check.encode(),hashlib.sha256).hexdigest()): raise ValueError()
+        if not hmac.compare_digest(received,hmac.new(key,check.encode(),hashlib.sha256).hexdigest()):
+            reason='init_bad_signature'; raise ValueError()
+        reason='init_bad_user'
         user=json.loads(parsed['user']); uid=user['id']
         if type(uid) is not int or not 0<uid<2**63: raise ValueError()
         safe={'id':uid,'first_name':str(user.get('first_name') or 'Гость')[:80], 'username':str(user.get('username') or '')[:64]}
         return safe, received
     except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
-        raise AuthError('Недействительная авторизация. Откройте меню заново.') from None
+        raise AuthError('Недействительная авторизация. Откройте меню заново.',reason) from None
 
 def session_user():
     raw=request.headers.get('X-Calido-Session','')
-    if not re.fullmatch(r'[A-Za-z0-9_-]{40,100}',raw): raise AuthError('Сессия истекла. Откройте меню заново.')
+    if not raw: raise AuthError('Сессия истекла. Откройте меню заново.','session_header_missing')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{40,100}',raw):
+        raise AuthError('Сессия истекла. Откройте меню заново.','session_token_format')
     if not take_rate(('session_ip',client_ip()),300): raise Busy('Слишком много запросов.')
     now=time.time(); th=sha(raw)
     with db_conn(http=True) as conn, conn.cursor() as cur:
-        cur.execute('SELECT * FROM sessions WHERE token_hash=%s AND revoked=FALSE AND expires_at>%s AND last_seen>%s',(th,now,now-SESSION_IDLE))
+        cur.execute('SELECT * FROM sessions WHERE token_hash=%s',(th,))
         row=cur.fetchone()
-        if not row: raise AuthError('Сессия истекла. Откройте меню заново.')
+        reason=None
+        if not row: reason='session_unknown'
+        elif row['revoked']: reason='session_revoked'
+        elif row['expires_at']<=now: reason='session_max_age'
+        elif row['last_seen']<=now-SESSION_IDLE: reason='session_idle'
+        if reason: raise AuthError('Сессия истекла. Откройте меню заново.',reason)
         if now-row['last_seen']>=60:
             cur.execute('UPDATE sessions SET last_seen=%s WHERE token_hash=%s AND revoked=FALSE',(now,th))
         return row['user_json']
@@ -1080,7 +1100,12 @@ def secure_response(response):
     return response
 
 @app.errorhandler(AuthError)
-def auth_error(e): return api_error(str(e),401,'auth')
+def auth_error(e):
+    # Fixed endpoint names and diagnostic codes only; no tokens, initData, user IDs, or headers.
+    endpoint=request.endpoint or 'unknown'
+    if take_rate(('auth_diag',endpoint,e.reason),6,60):
+        log.warning('auth_rejected: endpoint=%s reason=%s',endpoint,e.reason)
+    return api_error(str(e),401,'auth')
 @app.errorhandler(BadRequest)
 def bad_request(e): return api_error(str(e),400,'validation')
 @app.errorhandler(Conflict)
@@ -1115,7 +1140,9 @@ def create_session():
         cur.execute('''INSERT INTO sessions(token_hash,init_hash,chat_id,user_json,created_at,last_seen,expires_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(init_hash) DO NOTHING RETURNING token_hash''',
             (sha(raw),ih,user['id'],Json(user),now,now,now+SESSION_MAX))
-        if not cur.fetchone(): raise AuthError('Данные открытия меню уже использованы. Закройте меню и откройте заново.')
+        if not cur.fetchone(): raise AuthError('Данные открытия меню уже использованы. Закройте меню и откройте заново.','init_reused')
+    if take_rate(('auth_diag','created'),6,60):
+        log.info('auth_session_created')
     return jsonify(ok=True,token=raw,user=user,expires_at=now+SESSION_MAX,server_time=now)
 
 @app.route('/session/logout',methods=['POST'])
