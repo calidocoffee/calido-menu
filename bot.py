@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Calido Coffee 2.0 — backend. Python 3.10+; PostgreSQL; one polling instance.
+"""Calido Coffee 2.0.3 — backend. Python 3.10+; PostgreSQL; one polling instance.
 Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, psycopg2, waitress.
 No automatic refunds or payment creation via the direct YooKassa API.
 """
@@ -30,7 +30,7 @@ from psycopg2 import pool
 from psycopg2.extras import RealDictCursor, Json
 import telebot
 from telebot import apihelper
-from telebot.types import WebAppInfo, LabeledPrice, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
+from telebot.types import WebAppInfo, LabeledPrice, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, MenuButtonDefault
 from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
@@ -50,7 +50,9 @@ YOOKASSA_VAT_CODE = int(os.environ.get('YOOKASSA_VAT_CODE', '1'))
 ORDERS_ENABLED = os.environ.get('ORDERS_ENABLED', '1') == '1'
 # Trust Railway's documented X-Real-IP only when exclusively behind Railway's public proxy.
 TRUST_RAILWAY_PROXY = os.environ.get('TRUST_RAILWAY_PROXY', '1' if os.environ.get('RAILWAY_PROJECT_ID') else '0') == '1'
-MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=33'
+# Увеличивайте версию при публикации нового index.html (после успешной GitHub Pages).
+MINI_APP_VERSION = '35'
+MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=' + MINI_APP_VERSION
 FRONTEND_ORIGIN = 'https://calidocoffee.github.io'
 SARATOV_TZ = timezone(timedelta(hours=4))
 DB_MIN, DB_MAX = 1, 10
@@ -62,6 +64,10 @@ SESSION_IDLE = 7200
 SESSION_MAX = 43200
 STOPLIST_CACHE_TTL = 10
 RECONCILE_INTERVAL = 300
+SYSTEM_ALERT_INTERVAL = 6 * 3600
+POLL_LOCK_RETRY = 3
+# Stable per bot ID, including across token rotations; separate from existing transaction locks.
+POLL_LOCK_KEY = int.from_bytes(hashlib.sha256(('calido-poll-v1:'+TOKEN.split(':',1)[0]).encode()).digest()[:8], 'big', signed=True)
 # === ЛИМИТЫ ЗАКАЗА: единицы, рубли ===
 MAX_CART_POSITIONS = 20
 MAX_ITEM_QUANTITY = 10
@@ -572,7 +578,7 @@ apihelper.CONNECT_TIMEOUT = 3
 apihelper.READ_TIMEOUT = 5
 STARTED = time.time()
 state_lock = threading.Lock()
-state = {'poll':0., 'scheduler':0., 'outbox':0., 'reconcile':0., 'db':False, 'db_size':None, 'reconcile_ok':False}
+state = {'poll':0., 'scheduler':0., 'outbox':0., 'reconcile':0., 'db':False, 'db_size':None, 'reconcile_ok':False, 'poll_leader':False, 'menu_sync_ok':None}
 err_lock = threading.Lock()
 errors = deque(maxlen=1000)
 
@@ -1576,12 +1582,14 @@ def reconcile_loop():
 
 # === МОНИТОРИНГ ===
 def monitor_condition(cur,key,active,problem,recovery,now):
+    # Create the state row first so concurrent deployments serialize even the first warning.
+    cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (%s,FALSE,0) ON CONFLICT(key) DO NOTHING',(key,))
     cur.execute('SELECT active,last_alert FROM monitor_alerts WHERE key=%s FOR UPDATE',(key,)); old=cur.fetchone()
-    if active and (not old or not old['active'] or now-old['last_alert']>=900):
-        admin_notice(cur,f'monitor:{key}:{int(now//60)}',problem)
+    if active and (not old or not old['active'] or now-old['last_alert']>=SYSTEM_ALERT_INTERVAL):
+        admin_notice(cur,f'monitor:{key}:{uuid.uuid4().hex}',problem)
         cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (%s,TRUE,%s) ON CONFLICT(key) DO UPDATE SET active=TRUE,last_alert=EXCLUDED.last_alert',(key,now))
     elif not active and old and old['active']:
-        admin_notice(cur,f'recovered:{key}:{int(now//60)}',recovery)
+        admin_notice(cur,f'recovered:{key}:{uuid.uuid4().hex}',recovery)
         cur.execute('UPDATE monitor_alerts SET active=FALSE,last_alert=%s WHERE key=%s',(now,key))
 
 # Direct, rate-limited fallback when PostgreSQL itself is unavailable.
@@ -1634,7 +1642,7 @@ def monitor_loop():
                 with db_conn() as conn,conn.cursor() as cur: admin_notice(cur,'db-restored:'+str(int(now//60)),'✅ Соединение с PostgreSQL восстановлено.')
         except Exception as e:
             heartbeat('db',False); report_error('monitor',e); db_failed=True
-            if ADMIN_ID and now-last_db_alert>=900:
+            if ADMIN_ID and now-last_db_alert>=SYSTEM_ALERT_INTERVAL:
                 last_db_alert=now
                 try: bot.send_message(ADMIN_ID,'🚨 PostgreSQL или внутренняя диагностика недоступны. Новые платежи могут быть заблокированы. Проверьте Railway.')
                 except Exception: pass
@@ -1666,6 +1674,59 @@ def denied_action(uid,action):
     except Exception as e: report_error('denied_audit',e)
 
 def can_ready(uid,chat): return is_admin(uid,chat) or (BARISTA_CHAT_ID!=0 and chat==BARISTA_CHAT_ID and (uid==ADMIN_ID or uid in BARISTA_USER_IDS))
+
+
+PAYMENT_STATUS_LABELS = {'accepted':'Принято', 'review':'Требует проверки', 'unmatched':'Не сопоставлено'}
+ORDER_STATUS_LABELS = {'payment_processing':'Платёж обрабатывается', 'payment_review':'Платёж на проверке'}
+
+
+def format_money(minor, currency):
+    value = Decimal(minor) / 100
+    return f'{value:.2f} {"₽" if currency == "RUB" else currency}'
+
+
+def format_payments_report(rows):
+    lines = ['Онлайн-платежи за сегодня (Саратов):']
+    if not rows: return lines[0] + '\nНет платежей.'
+    accepted = {}
+    for r in rows:
+        currency = r['currency']
+        label = PAYMENT_STATUS_LABELS.get(r['status'], 'Неизвестный статус')
+        lines.append(f'{label}: {r["n"]} • {format_money(r["s"], currency)}, возвраты {format_money(r["refunds"], currency)}')
+        if r['status'] == 'accepted':
+            accepted[currency] = accepted.get(currency, 0) + r['s'] - r['refunds']
+    if accepted:
+        lines.append('\nПринято за вычетом учтённых возвратов (до комиссий):')
+        for currency, amount in sorted(accepted.items()): lines.append(format_money(amount, currency))
+    else:
+        lines.append('\nПодтверждённых принятых платежей нет.')
+    lines.append('Возвраты относятся к платежам, принятым сегодня; это не банковская выписка и не чистая прибыль.')
+    return '\n'.join(lines)
+
+
+MONITOR_LABELS = {'poll':'Telegram polling', 'scheduler':'Планировщик', 'outbox':'Очередь уведомлений', 'yookassa':'ЮKassa', 'db_size':'Размер базы'}
+
+
+def current_technical_issues(snapshot, now, active_keys, financial_count, delayed_count, stuck_count=0):
+    issues = []
+    for name, max_age in [('poll',90), ('scheduler',30), ('outbox',90)]:
+        if not snapshot[name] or now - snapshot[name] >= max_age:
+            issues.append(MONITOR_LABELS[name] + ': нет свежего сигнала' if now - STARTED > 120 else MONITOR_LABELS[name] + ': ожидается подтверждение запуска')
+    if not provider_enabled(): issues.append('ЮKassa: API не настроен')
+    elif not snapshot['reconcile_ok'] or not snapshot['reconcile'] or now - snapshot['reconcile'] > 900:
+        issues.append('ЮKassa: нет актуальной успешной сверки')
+    if snapshot.get('menu_sync_ok') is False: issues.append('Кнопка меню Telegram: синхронизация не подтверждена')
+    if (snapshot['db_size'] >= 400*1024*1024 if snapshot['db_size'] is not None else 'db_size' in active_keys): issues.append('Размер базы: превышен порог мониторинга')
+    if financial_count: issues.append(f'Финансовые операции на проверке: {financial_count} (/payment_issues)')
+    if stuck_count: issues.append(f'Заказы с неопределённым или задержанным платежом: {stuck_count} (/payment_issues)')
+    if delayed_count: issues.append(f'Просроченные уведомления бариста: {delayed_count} (/queue)')
+    return issues
+
+
+def format_errors_report(issues, rows):
+    active = '\n'.join('• '+x for x in issues) or 'По текущим проверкам проблем не обнаружено.'
+    history = '\n'.join(f'{saratov_now(r["created_at"]).strftime("%d.%m %H:%M")} {r["area"]}: {r["kind"]}' for r in rows) or 'Нет.'
+    return 'Текущие проблемы и проверки:\n'+active+'\n\nИстория технических ошибок (до 25 последних, за 7 дней):\n'+history
 
 
 def send_text(chat,text,markup=None):
@@ -1755,7 +1816,7 @@ ADMIN_HELP='''☕️ Calido Coffee — команды администратор
 /payments — онлайн-платежи за сегодня
 /payment_issues — аномалии и зависшие платежи
 /reconcile — запустить сверку ЮKassa
-/errors — технические ошибки
+/errors — текущие проблемы и история ошибок
 /myid — личный ID и ID чата
 /revoke_sessions ID — отозвать сессии клиента
 /release_payment КЛЮЧ — освободить заказ ТОЛЬКО после проверки, что платёж не состоялся
@@ -1789,6 +1850,8 @@ def admin_command(message,cmd,args):
                     if match: mem=f'{int(match.group(1))/1024:.1f} МБ'
             except OSError: pass
             text=(f'☕️ Calido Coffee — диагностика\nPostgreSQL: доступна\nTelegram polling: {"работает" if now-s["poll"]<90 else "нет свежего сигнала"}\n'
+                f'Право polling: {"получено" if s["poll_leader"] else "ожидание"}\n'
+                f'Кнопка меню: {"синхронизирована" if s["menu_sync_ok"] is True else "не подтверждена"} (v={MINI_APP_VERSION})\n'
                 f'Планировщик: {"работает" if now-s["scheduler"]<30 else "нет сигнала"}\nОчередь: {q}\n'
                 f'ЮKassa: {"OK" if provider_enabled() and s["reconcile_ok"] and now-s["reconcile"]<=900 else "не проверена / ошибка / ручной режим"}\nПроблемные платежи: {issues}\n'
                 f'База: {size/1024/1024:.2f} МБ\nRAM процесса: {mem}\nСоединения: {connections}/{DB_MAX}\n'
@@ -1799,15 +1862,19 @@ def admin_command(message,cmd,args):
         elif cmd=='payments':
             day=saratov_now().replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
             cur.execute('''SELECT status,currency,count(*) AS n,COALESCE(sum(amount_minor),0) AS s,COALESCE(sum(refunded_minor),0) AS refunds FROM payments WHERE paid_at>=%s GROUP BY status,currency ORDER BY status,currency''',(day,)); rows=cur.fetchall()
-            text='Онлайн-платежи за сегодня (Саратов):\n'+('\n'.join(f'{r["status"]}: {r["n"]} • {r["s"]/100:.2f} {r["currency"]}, возвраты {r["refunds"]/100:.2f}' for r in rows) or 'Нет платежей.')
+            text=format_payments_report(rows)
         elif cmd=='payment_issues':
             cur.execute("SELECT id,order_key,provider_charge_id,amount_minor,currency,issue FROM payments WHERE status IN ('review','unmatched') AND resolved_at IS NULL ORDER BY paid_at DESC LIMIT 20"); rows=cur.fetchall()
             text='Платежи на проверке (последние 20):\n'+('\n'.join(f'#{r["id"]} | {r["amount_minor"]/100:.2f} {r["currency"]} | {r["issue"]}\nЗаказ: {r["order_key"] or "—"}\nЮKassa: {r["provider_charge_id"] or "—"}' for r in rows) or 'Нет.')
             cur.execute("SELECT order_key,order_no,status,issue FROM orders WHERE status IN ('payment_processing','payment_review') ORDER BY created_at DESC LIMIT 20")
-            text+='\n\nЗаказы с неопределённым состоянием:\n'+('\n'.join(f'№{r["order_no"]} • {r["status"]} • {r["issue"] or ""}\n{r["order_key"]}' for r in cur.fetchall()) or 'Нет.')
+            text+='\n\nЗаказы с неопределённым состоянием:\n'+('\n'.join(f'№{r["order_no"]} • {ORDER_STATUS_LABELS.get(r["status"], "Неизвестный статус")} • {r["issue"] or ""}\n{r["order_key"]}' for r in cur.fetchall()) or 'Нет.')
         elif cmd=='errors':
-            cur.execute('SELECT * FROM technical_errors ORDER BY id DESC LIMIT 25'); rows=cur.fetchall()
-            text='Последние технические ошибки:\n'+('\n'.join(f'{saratov_now(r["created_at"]).strftime("%d.%m %H:%M")} {r["area"]}: {r["kind"]}' for r in rows) or 'Нет.')
+            cur.execute('SELECT key FROM monitor_alerts WHERE active=TRUE'); active_keys={r['key'] for r in cur.fetchall()}
+            cur.execute("SELECT count(*) AS n FROM payments WHERE status IN ('review','unmatched') AND resolved_at IS NULL"); financial=cur.fetchone()['n']
+            cur.execute("SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE AND kind IN ('barista','reminder') AND created_at<%s",(now-120,)); delayed=cur.fetchone()['n']
+            cur.execute('SELECT * FROM technical_errors WHERE created_at>=%s ORDER BY id DESC LIMIT 25',(now-7*86400,)); rows=cur.fetchall()
+            cur.execute("SELECT count(*) AS n FROM orders WHERE status='payment_review' OR (status='payment_processing' AND processing_at<%s)",(now-900,)); stuck=cur.fetchone()['n']
+            text=format_errors_report(current_technical_issues(status_snapshot(),now,active_keys,financial,delayed,stuck),rows)
         elif cmd=='revoke_sessions':
             if not args.isdigit(): text='Использование: /revoke_sessions TELEGRAM_ID'
             else:
@@ -1837,6 +1904,38 @@ def admin_command(message,cmd,args):
     send_text(chat,text,markup)
 
 
+def sync_default_menu_button(tenure):
+    """Use one URL for /start and the global button. Keep the existing button caption."""
+    try:
+        if not tenure.is_set(): return False
+        current = bot.get_chat_menu_button()
+        if not tenure.is_set(): return False
+        text = getattr(current, 'text', None) or 'Calido'
+        if getattr(current, 'type', None) != 'web_app' or getattr(getattr(current, 'web_app', None), 'url', None) != MENU_URL:
+            if not bot.set_chat_menu_button(menu_button=MenuButtonWebApp(type='web_app',text=text,web_app=WebAppInfo(url=MENU_URL))):
+                raise RuntimeError('menu sync not confirmed')
+        with state_lock:
+            if not tenure.is_set(): return False
+            state['menu_sync_ok'] = True
+        log.info('menu_button_synced version=%s', MINI_APP_VERSION)
+        return True
+    except Exception as e:
+        with state_lock:
+            if tenure.is_set(): state['menu_sync_ok'] = False
+        report_error('menu_button_sync',e)
+        return False
+
+
+def reset_private_menu_override(chat_id):
+    # Drop a stale per-chat override, so future global version bumps also reach this chat.
+    # If global sync is not confirmed, preserve the current private button; /start still has a fresh URL.
+    if status_snapshot()['menu_sync_ok'] is not True: return
+    try:
+        if not bot.set_chat_menu_button(chat_id=chat_id,menu_button=MenuButtonDefault(type='default')):
+            raise RuntimeError('private menu sync not confirmed')
+    except Exception as e: report_error('menu_button_private',e)
+
+
 def ordinary_update(update):
     try:
         call=update.callback_query
@@ -1857,7 +1956,8 @@ def ordinary_update(update):
                 tmp=bot.send_message(m.chat.id,'⏳',reply_markup=ReplyKeyboardRemove()); bot.delete_message(m.chat.id,tmp.message_id)
             except Exception: pass
             markup=InlineKeyboardMarkup(); markup.add(InlineKeyboardButton('☕️ Открыть меню Calido coffee',web_app=WebAppInfo(url=MENU_URL)))
-            bot.send_message(m.chat.id,'Привет! Это Calido coffee🤎 Твой вкусный кофе и завтраки уже ждут в меню!',reply_markup=markup); return
+            bot.send_message(m.chat.id,'Привет! Это Calido coffee🤎 Твой вкусный кофе и завтраки уже ждут в меню!',reply_markup=markup)
+            reset_private_menu_override(m.chat.id); return
         admin_command(m,cmd,args)
     except Exception as e:
         report_error('telegram_command',e)
@@ -1880,22 +1980,95 @@ def queue_command(update):
         future.add_done_callback(lambda _:command_slots.release())
     except Exception: command_slots.release(); raise
 
+@contextmanager
+def polling_leadership():
+    # Pin a single pool connection for the entire polling tenure. No transaction is held open.
+    # Close rather than return it to the pool: a session-level lock must not leak to another user.
+    acquired = db_slots.acquire(timeout=DB_WAIT)
+    conn = None
+    if not acquired: raise Busy('Нет свободного соединения для polling.')
+    try:
+        init_pool()
+        conn = db_pool.getconn()
+        conn.rollback()
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute('SELECT pg_try_advisory_lock(%s::bigint) AS locked',(POLL_LOCK_KEY,))
+            locked = cur.fetchone()['locked']
+        yield conn if locked else None
+    finally:
+        try:
+            if conn is not None:
+                db_pool.putconn(conn,close=True)
+        finally:
+            db_slots.release()
+
+
+def check_poll_connection(conn):
+    # A connection loss releases the lock in PostgreSQL. Never silently reconnect this session.
+    if conn.closed: raise psycopg2.InterfaceError('Polling lock connection closed')
+    with conn.cursor() as cur:
+        cur.execute('SELECT 1')
+        cur.fetchone()
+
+
 def run_bot():
     offset=None
+    waiting=False
+    menu_future=None
     while True:
         try:
-            # Report a successful Telegram API response, not merely an attempted request.
-            updates=bot.get_updates(offset=offset,limit=20,timeout=25,long_polling_timeout=20,allowed_updates=['message','pre_checkout_query','callback_query'])
-            heartbeat('poll')
-            for upd in updates:
-                if upd.pre_checkout_query: checkout(upd.pre_checkout_query)
-                elif upd.message and upd.message.successful_payment:
-                    record_successful_payment(upd.message)  # exceptions deliberately propagate; do not acknowledge this update
-                else: queue_command(upd)
-                offset=upd.update_id+1
-                heartbeat('poll')
+            with polling_leadership() as leader:
+                if leader is None:
+                    if not waiting: log.info('poll_lock_waiting: previous instance still owns polling')
+                    waiting=True
+                else:
+                    waiting=False
+                    heartbeat('poll_leader',True)
+                    log.info('poll_lock_acquired')
+                    tenure=threading.Event(); tenure.set()
+                    try:
+                        menu_attempt=0.
+                        while True:
+                            check_poll_connection(leader)
+                            # Run network calls off the financial polling thread. Only one sync task at a time.
+                            if (status_snapshot()['menu_sync_ok'] is not True and time.monotonic() >= menu_attempt
+                                    and (menu_future is None or menu_future.done())):
+                                menu_future=command_executor.submit(sync_default_menu_button,tenure)
+                                menu_attempt=time.monotonic()+300
+                            try:
+                                updates=bot.get_updates(offset=offset,limit=20,timeout=25,long_polling_timeout=20,allowed_updates=['message','pre_checkout_query','callback_query'])
+                            except Exception as e:
+                                report_error('telegram_poll',e)
+                                heartbeat('poll',0.)
+                                time.sleep(15 if getattr(e,'error_code',None)==409 else 3)
+                                continue
+                            # On loss of the lock session during long polling, don't process this batch or advance offset.
+                            check_poll_connection(leader)
+                            heartbeat('poll')
+                            try:
+                                for upd in updates:
+                                    check_poll_connection(leader)
+                                    if upd.pre_checkout_query: checkout(upd.pre_checkout_query)
+                                    elif upd.message and upd.message.successful_payment:
+                                        record_successful_payment(upd.message)  # do not advance offset before commit
+                                    else: queue_command(upd)
+                                    offset=upd.update_id+1
+                                    heartbeat('poll')
+                            except (psycopg2.InterfaceError, psycopg2.OperationalError) as e:
+                                # Recheck leadership outside the processing error handler before polling again.
+                                check_poll_connection(leader)
+                                report_error('telegram_update',e); time.sleep(3)
+                            except Exception as e:
+                                report_error('telegram_update',e); time.sleep(3)
+                    finally:
+                        with state_lock: tenure.clear()
+                        heartbeat('poll_leader',False)
+                        heartbeat('poll',0.)
+                        heartbeat('menu_sync_ok',None)
         except Exception as e:
-            report_error('telegram_poll',e); time.sleep(3)
+            report_error('poll_lock',e)
+        time.sleep(POLL_LOCK_RETRY)
 
 if __name__=='__main__':
     if not PAYMENT_TOKEN: raise RuntimeError('PAYMENT_TOKEN не задан')
