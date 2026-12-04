@@ -2199,7 +2199,7 @@ def sync_default_menu_button(tenure):
         if not tenure.is_set(): return False
         current = bot.get_chat_menu_button()
         if not tenure.is_set(): return False
-        text = getattr(current, 'text', None) or 'Calido'
+        text = getattr(current, 'text', None) or 'Calido coffee'
         if getattr(current, 'type', None) != 'web_app' or getattr(getattr(current, 'web_app', None), 'url', None) != MENU_URL:
             if not bot.set_chat_menu_button(menu_button=MenuButtonWebApp(type='web_app',text=text,web_app=WebAppInfo(url=MENU_URL))):
                 raise RuntimeError('menu sync not confirmed')
