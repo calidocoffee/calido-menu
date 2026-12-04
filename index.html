@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-O5a0D958VQhXbf2wpXjT1653KAkRbVh96znG0zJJ8Hg='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-A7uMbeWedZSSWA3P+MSN14qIPJ2GK+Roa6P3fq/PwTg='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
 <title>Calido Coffee</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
@@ -35,6 +35,9 @@ body{background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-co
 .live-order-card.ready{background-color:rgba(46,125,50,.12);border-color:#2e7d32}
 .live-order-title{font-weight:bold;font-size:14px;margin-bottom:4px;display:block}
 .live-order-sub{font-size:12px;color:var(--tg-theme-hint-color,#666);display:block}
+.order-received-btn{display:block;width:100%;margin-top:10px;padding:10px 12px;border:1px solid #3e2723;border-radius:10px;background:#3e2723;color:#fff;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.order-received-btn:disabled{opacity:.55;cursor:default}
+:root[data-calido-theme="dark"] .order-received-btn{background:#3e2723;border-color:#72544c;color:#fff}
 .categories-wrap{position:relative;background-color:var(--tg-theme-bg-color,#fff)}
 .categories-wrap::before,.categories-wrap::after{content:"";position:absolute;top:0;bottom:0;width:24px;pointer-events:none;opacity:0;transition:opacity .18s ease;z-index:2}
 .categories-wrap::before{left:0;background:linear-gradient(to left,rgba(255,255,255,0),var(--tg-theme-bg-color,#fff))}
@@ -183,6 +186,7 @@ let catalog=null,catalogVersion='',products=new Map(),catalogFresh=false,ordersE
 let serverClock=null,stopList=new Set(),stopFresh=false,stopUpdated=0;
 let cart=new Map(),userFavorites=[],userHistory=[],favoritesRevision=0,historyRevision=0,cloudQueue=Promise.resolve();
 let attempt=null,attemptState=null,processingOrder=null,activeOrder=null,activeStatusFresh=false;
+const receivedConfirmed=new Set(),receivedPending=new Set();
 let currentView='menu',currentCategory='seasonal',menuViewMode='grid',modalState=null,requestedSlot='asap';
 let isSubmitting=false,invoiceOpen=false,invoiceWatchdog=null,invoiceOperation=null,closeAfterPayment=false;
 let statusTimer=null,stopTimer=null,menuTimer=null,statusPromise=null,pollErrors=0;
@@ -327,7 +331,7 @@ function loadStorageData(){if(storageLoaded||!user||!catalog)return;storageLoade
 }
 function recordPaidOrder(order){if(!attempt||!order||!order.payment_confirmed)return false;const a=attempt,orderKey=order.order_key;if(!userHistory.some(h=>h.order_key===orderKey)){userHistory.unshift({order_key:orderKey,order_no:order.order_no||null,date:formatDate(order.paid_at||serverMs()/1000),total:order.total_sum,items:a.request.items.map(i=>({config:clone(i.config),count:i.count,title:buildItemFromConfig(i.config)?.title}))});saveHistory();}
     // Never clear a changed basket, or a basket belonging to a later independent order.
-    if(cartSignature(itemSnapshot())===a.signature){cart.clear();saveCart();}attempt=null;attemptState=null;saveAttempt();processingOrder=null;activeOrder=order;activeStatusFresh=true;renderCurrent();updateMainButton();if(closeAfterPayment){closeAfterPayment=false;tgCall(()=>tg.close());}return true;}
+    if(cartSignature(itemSnapshot())===a.signature){cart.clear();saveCart();}attempt=null;attemptState=null;saveAttempt();processingOrder=null;activeOrder=isReceived(order)?null:order;activeStatusFresh=true;renderCurrent();updateMainButton();if(closeAfterPayment){closeAfterPayment=false;tgCall(()=>tg.close());}return true;}
 
 // === РАСПИСАНИЕ, ВРЕМЯ И ЛИМИТЫ ===
 function getScheduleRules(){if(!catalog)return null;const t=getSaratovTime(),r=catalog.schedule[t.day===0||t.day===6?'weekend':'weekday'];return {...r,nowMin:t.totalMinutes,isCafeClosed:t.totalMinutes>=r.drinks_close,isKitchenClosed:t.totalMinutes>=r.kitchen_close};}
@@ -365,7 +369,24 @@ function renderModal(){if(!modalState)return;const p=products.get(modalState.pro
 }
 
 // === ЛИЧНЫЙ КАБИНЕТ, КОРЗИНА, ИСТОРИЯ ===
-function activeCard(order,processing=false){const n=el('div','live-order-card'+(order.status==='ready'?' ready':''));let label=processing?'⏳ Банк обрабатывает платёж':order.status==='ready'?'🎉 Ваш заказ готов. Ждем вас на стойке':order.status==='scheduled'?'📅 Предзаказ принят ('+safeText(order.ready_label)+')':'⏳ Бариста готовит ваш заказ ('+safeText(order.ready_label)+')';if(order.status==='payment_review')label='⚠️ Платёж требует проверки';add(n,el('span','live-order-title',label),el('span','live-order-sub',(order.order_no?'Заказ №'+order.order_no+' • ':'')+(order.short_items||'')+(processing?' Не оплачивайте повторно.':'')));return n;}
+function isReceived(order){return !!order&&(order.customer_received_at!=null||receivedConfirmed.has(order.order_key));}
+function canConfirmReceived(order){return !!order&&order.payment_confirmed===true&&['cooking','ready'].includes(order.status)&&!isReceived(order);}
+function refreshReceivedView(){if(currentView==='menu')renderLiveOrder();else if(currentView==='profile')renderProfile();}
+async function confirmReceived(order){
+    if(!canConfirmReceived(order)||!sessionToken||authExpired||receivedPending.has(order.order_key))return;
+    const key=order.order_key;receivedPending.add(key);refreshReceivedView();
+    try{
+        const ok=await new Promise(resolve=>{const text='Вы уже получили свой заказ? Подтвердите получение, чтобы скрыть уведомление.';try{if(tg&&typeof tg.showConfirm==='function'){tg.showConfirm(text,v=>resolve(v===true));return;}}catch(_){}resolve(window.confirm(text));});
+        if(!ok)return;
+        const d=await api('/order_received',{method:'POST',auth:true,body:{order_key:key},timeout:5000});
+        if(d.order_key!==key||typeof d.customer_received_at!=='number'||!Number.isFinite(d.customer_received_at))throw new ApiError('Не удалось подтвердить получение. Повторите попытку.');
+        receivedConfirmed.add(key);if(activeOrder?.order_key===key)activeOrder=null;
+        // A status request already in flight must not resurrect the confirmed order.
+        refreshReceivedView();if(statusPromise)await statusPromise;await fetchStatus();
+    }catch(e){alertUser(e.message||'Не удалось подтвердить получение. Повторите попытку.');}
+    finally{receivedPending.delete(key);refreshReceivedView();}
+}
+function activeCard(order,processing=false){const n=el('div','live-order-card'+(order.status==='ready'?' ready':''));let label=processing?'⏳ Банк обрабатывает платёж':order.status==='ready'?'🎉 Ваш заказ готов. Ждем вас на стойке':order.status==='scheduled'?'📅 Предзаказ принят ('+safeText(order.ready_label)+')':'⏳ Бариста готовит ваш заказ ('+safeText(order.ready_label)+')';if(order.status==='payment_review')label='⚠️ Платёж требует проверки';add(n,el('span','live-order-title',label),el('span','live-order-sub',(order.order_no?'Заказ №'+order.order_no+' • ':'')+(order.short_items||'')+(processing?' Не оплачивайте повторно.':'')));if(!processing&&canConfirmReceived(order)){const b=btn('order-received-btn','✓ Заказ уже у меня',e=>{e.stopPropagation();void confirmReceived(order);});b.disabled=receivedPending.has(order.order_key)||!sessionToken||authExpired;if(receivedPending.has(order.order_key))b.textContent='Подтверждаем…';n.append(b);}return n;}
 function renderLiveOrder(){const n=clear($('menu-live-order')),o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;n.style.display=o?'block':'none';if(o)n.append(activeCard(o,!!processingOrder));}
 function renderProfile(){const n=clear($('profile-active-order'));const o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;if(o){const c=activeCard(o,!!processingOrder);c.style.cursor='default';if(o.payment_confirmed)c.append(el('span','live-order-sub','Оплачено: '+o.total_sum+' ₽ (в '+safeText(o.paid_time)+') • Время: '+safeText(o.ready_label)));if(!activeStatusFresh)c.append(el('span','live-order-sub','Не удалось обновить статус.'));n.append(c);}else n.append(el('div','empty-hint',activeStatusFresh?'Сейчас нет активных заказов в работе':'Статус заказа пока недоступен'));$('favs-count-badge').textContent=userFavorites.length;$('hist-count-badge').textContent=userHistory.length;}
 function openProfile(){closeModal();showScreen('profile');void fetchStatus();}
@@ -382,7 +403,7 @@ function openExternal(url){try{const u=new URL(url);if(u.protocol!=='https:'||![
 // === СТАТУСЫ И ОПЛАТА ===
 function normalizeOrder(o){if(!plain(o)||!str(o.order_key,100)||!str(o.status,30)||!int(o.total_sum,0,20000000))return null;if(!['pending','expired','payment_processing','payment_review','scheduled','cooking','ready'].includes(o.status))return null;return o;}
 async function refreshAttempt(){if(!attempt||!sessionToken||authExpired)return null;const id=attempt.operation_id;const d=await api('/payment_status?operation_id='+encodeURIComponent(id),{auth:true,timeout:5000});if(!attempt||attempt.operation_id!==id)return null;const o=d.order===null?null:normalizeOrder(d.order);if(d.order!==null&&!o)throw new ApiError('Некорректный статус заказа.');attemptState=o;if(o&&o.payment_confirmed){recordPaidOrder(o);return o;}if(o&&o.status==='payment_processing'){processingOrder=o;debug('⏳ Банк обрабатывает платёж. Не оплачивайте заказ повторно.');}else if(o&&o.status==='payment_review'){if(o.review_resolved===true){attempt=null;attemptState=null;saveAttempt();debug('Администратор завершил проверку платежа. Корзина сохранена. Перед новым заказом уточните результат у администратора.');alertUser('Проверка прежнего платежа завершена. Уточните результат у администратора, прежде чем оплачивать новый заказ.');}else debug('⚠️ Платёж требует проверки. Не оплачивайте заказ повторно. Обратитесь к администратору.');}else if(o&&o.status==='expired'){if(processingOrder?.order_key===o.order_key)processingOrder=null;attempt=null;attemptState=null;saveAttempt();debug('Срок действия счёта истёк. Можно оформить заказ заново.');}else if(!o){attemptState=null;/* A network timeout can occur before invoice creation commits. Keep the same operation ID for retries. */}renderCurrent();return o;}
-async function fetchStatus(){if(statusPromise)return statusPromise;if(!sessionToken||authExpired||document.hidden||critical)return;statusPromise=(async()=>{try{const d=await api('/order_status',{auth:true,timeout:5000});activeOrder=d.active_order===null?null:normalizeOrder(d.active_order);processingOrder=d.processing===null?null:normalizeOrder(d.processing);activeStatusFresh=true;pollErrors=0;if(attempt)await refreshAttempt();renderCurrent();}catch(_){activeStatusFresh=false;pollErrors=Math.min(4,pollErrors+1);renderCurrent();}finally{statusPromise=null;scheduleStatus();}})();return statusPromise;}
+async function fetchStatus(){if(statusPromise)return statusPromise;if(!sessionToken||authExpired||document.hidden||critical)return;statusPromise=(async()=>{try{const d=await api('/order_status',{auth:true,timeout:5000});activeOrder=d.active_order===null?null:normalizeOrder(d.active_order);if(isReceived(activeOrder))activeOrder=null;processingOrder=d.processing===null?null:normalizeOrder(d.processing);activeStatusFresh=true;pollErrors=0;if(attempt)await refreshAttempt();renderCurrent();}catch(_){activeStatusFresh=false;pollErrors=Math.min(4,pollErrors+1);renderCurrent();}finally{statusPromise=null;scheduleStatus();}})();return statusPromise;}
 function scheduleStatus(){clearTimeout(statusTimer);if(document.hidden||authExpired||critical||!sessionToken)return;const base=activeOrder||processingOrder||attempt?8000:30000;statusTimer=setTimeout(fetchStatus,Math.min(60000,base*Math.pow(2,pollErrors))+Math.random()*800);}
 function scheduleStop(){clearTimeout(stopTimer);if(document.hidden||critical)return;stopTimer=setTimeout(async()=>{await fetchStopList();scheduleStop();},(stopFresh?15000:30000)+Math.random()*1000);}
 function scheduleMenu(){clearTimeout(menuTimer);if(document.hidden||critical)return;menuTimer=setTimeout(async()=>{await loadMenu();if(!sessionToken&&!authExpired)await authorize();scheduleMenu();},(catalogFresh?120000:30000)+Math.random()*1000);}
