@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Calido Coffee 2.2.0 — backend. Python 3.10+; PostgreSQL; one polling instance.
+"""Calido Coffee 2.2.1 — backend. Python 3.10+; PostgreSQL; one polling instance.
 Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, psycopg2, waitress.
 No automatic refunds or payment creation via the direct YooKassa API.
 """
@@ -2065,6 +2065,18 @@ def callback_reply(call,text=''):
     try: bot.answer_callback_query(call.id,text=text[:190] or None)
     except Exception as e: report_error('callback_answer',e)
 
+def stop_set_item(cur,uid,pid,desired=None):
+    # Caller holds the stop-list transaction lock. None preserves legacy toggle behavior.
+    if desired is None:
+        cur.execute('SELECT 1 FROM stop_list WHERE prod_id=%s',(pid,)); desired=not bool(cur.fetchone())
+    if desired:
+        cur.execute('INSERT INTO stop_list(prod_id) VALUES (%s) ON CONFLICT DO NOTHING',(pid,))
+        if cur.rowcount: audit(cur,uid,'stoplist_add',pid)
+        return '🔴 Убрано в стоп'
+    cur.execute('DELETE FROM stop_list WHERE prod_id=%s',(pid,))
+    if cur.rowcount: audit(cur,uid,'stoplist_remove',pid)
+    return '🟢 Снова в меню'
+
 def stop_callback(call):
     uid=call.from_user.id; chat=call.message.chat.id
     if not is_admin(uid,chat): denied_action(uid,'stoplist'); callback_reply(call,'Нет доступа.'); return
@@ -2076,9 +2088,7 @@ def stop_callback(call):
             else:
                 rest=data[len('sl_tog_'):]; cat,sep,pid=rest.partition('_')
                 if not sep or cat not in CATEGORY_LABELS or pid not in MENU_CATALOG or MENU_CATALOG[pid]['category']!=cat: raise BadRequest('Товар не найден.')
-                cur.execute('DELETE FROM stop_list WHERE prod_id=%s RETURNING prod_id',(pid,))
-                if cur.fetchone(): audit(cur,uid,'stoplist_remove',pid); msg='🟢 Снова в меню'
-                else: cur.execute('INSERT INTO stop_list(prod_id) VALUES (%s) ON CONFLICT DO NOTHING',(pid,)); audit(cur,uid,'stoplist_add',pid); msg='🔴 Убрано в стоп'
+                msg=stop_set_item(cur,uid,pid)
                 action=cat
         stopped=strict_stoplist(cur)
     if action: invalidate_stoplist()
@@ -2187,6 +2197,7 @@ def staff_order_command(message,cmd,args):
 
 
 ADMIN_HELP='''☕️ Calido Coffee — команды администратора
+/admin — кнопочная панель управления
 /stoplist — стоп-лист
 /active_orders — восстановить карточки незавершённых заказов
 /ready НОМЕР — отметить оплаченный заказ готовым
@@ -2207,7 +2218,8 @@ ADMIN_HELP='''☕️ Calido Coffee — команды администратор
 /resolve_payment ID — отметить финансовую аномалию проверенной вручную
 /help — эта справка'''
 
-def operations_command(message,cmd,args):
+def operations_command(message,cmd,args,respond=None):
+    respond=respond or send_text
     uid=message.from_user.id; chat=message.chat.id; admin=is_admin(uid,chat)
     if not can_ready(uid,chat) or (cmd in ('test','refund_decision') and not admin): denied_action(uid,cmd); return
     now=time.time(); bits=args.lower().split(); text=''
@@ -2251,7 +2263,7 @@ def operations_command(message,cmd,args):
                         meta_write(cur,'operations_v220',canonical_json(state)); audit(cur,uid,'service',args); text='Приём заказов обновлён. Оплаченные заказы не изменены; график и стоп-лист продолжают действовать.'
                 else: text='Неверные параметры. /load или /service без параметров — справка.'
             else: text='Неверные параметры. Отправьте команду без параметров для справки.'
-    send_text(chat,text)
+    respond(chat,text)
 
 def report_period(args,now):
     today=saratov_now(now).replace(hour=0,minute=0,second=0,microsecond=0)
@@ -2289,17 +2301,18 @@ def period_payments(cur,args,now):
     lines.append('Возвраты отнесены к дате создания операции ЮKassa, если дата завершения недоступна. Тесты включены в итог. Не банковская выписка и не прибыль.')
     return '\n'.join(lines)
 
-def admin_command(message,cmd,args):
+def admin_command(message,cmd,args,respond=None):
+    respond=respond or send_text
     uid=message.from_user.id; chat=message.chat.id
     if not is_admin(uid,chat):
         if cmd in ('stoplist','health','queue','payments','payment_issues','reconcile','errors','revoke_sessions','release_payment','resolve_payment','storage'): denied_action(uid,cmd)
         return
     now=time.time()
-    if cmd=='help': send_text(chat,ADMIN_HELP); return
+    if cmd=='help': respond(chat,ADMIN_HELP); return
     if cmd=='reconcile':
-        if not provider_enabled(): send_text(chat,'ЮKassa API не настроен. Используйте ручную сверку в личном кабинете.'); return
+        if not provider_enabled(): respond(chat,'ЮKassa API не настроен. Используйте ручную сверку в личном кабинете.'); return
         with db_conn() as conn,conn.cursor() as cur: audit(cur,uid,'reconcile')
-        reconcile_wakeup.set(); send_text(chat,'Сверка запрошена. Результат можно посмотреть в /health и /payment_issues.'); return
+        reconcile_wakeup.set(); respond(chat,'Сверка запрошена. Результат можно посмотреть в /health и /payment_issues.'); return
     markup=None
     with db_conn() as conn,conn.cursor() as cur:
         if cmd=='stoplist':
@@ -2385,7 +2398,273 @@ def admin_command(message,cmd,args):
             else:
                 cur.execute("UPDATE payments SET resolved_at=%s WHERE id=%s AND status IN ('review','unmatched') AND resolved_at IS NULL",(now,int(bits[0]))); n=cur.rowcount; audit(cur,uid,'payment_issue_resolved',bits[0]); text=f'Отмечено проверенными: {n}. Статус заказа не изменён.'
         else: return
-    send_text(chat,text,markup)
+    respond(chat,text,markup)
+
+
+# === INLINE ADMIN / STAFF PANEL (2.2.1) ===
+# All mutation buttons are owner/chat/message-bound, short-lived, and single-use.
+# No new database tables or background jobs. Existing command authorization is retained.
+PANEL_TTL=1800
+PANEL_MAX=64
+PANEL_SESSIONS=OrderedDict()
+PANEL_LOCK=threading.Lock()
+PANEL_GROUPS={'bar':'☕ Бар','kitchen':'🍳 Кухня','both':'☕🍳 Оба направления'}
+PANEL_ORDERS={'cooking':'🔥 Готовятся','scheduled':'🕒 Предзаказы','ready':'✅ Готовые за 24 ч','late':'⚠️ Просроченные','hold':'🛑 Ожидают решения о возврате','refunds':'↩️ Заказы с возвратами'}
+PANEL_REPORTS={'health':'💚 Состояние сервера','storage':'💾 Хранилище и копии','queue':'📨 Очередь уведомлений','errors':'⚠️ Ошибки','payment_issues':'💳 Проблемные платежи','help':'📖 Список команд'}
+
+def panel_button(label,*action): return (label,action)
+
+def panel_back(page='main',*args):
+    return [[panel_button('⬅️ Назад','page',page,*args)],[panel_button('🏠 Главное меню','page','main')]] if page!='main' else [[panel_button('🏠 Главное меню','page','main')]]
+
+def panel_context(uid,chat):
+    from types import SimpleNamespace
+    return SimpleNamespace(from_user=SimpleNamespace(id=uid),chat=SimpleNamespace(id=chat))
+
+def panel_until(ts):
+    if ts>=4102444800: return 'до ручного отключения'
+    return 'до '+saratov_now(ts).strftime('%d.%m %H:%M')
+
+def panel_ops_text(s,admin):
+    lines=[]
+    for g in ('bar','kitchen'):
+        l=s['load'].get(g); v=s['service'].get(g)
+        lines.append(PANEL_GROUPS[g]+': '+(f'+{l["extra"]} мин, {panel_until(l["until"])}' if l else 'обычная загрузка'))
+        lines.append('   '+('🛑 Приём приостановлен '+panel_until(v['until']) if v else '🟢 Приём по графику'))
+    if admin: lines.append('🧪 Тест: '+('включён '+panel_until(s['test_until']) if s['test_until'] else 'выключен'))
+    return '\n'.join(lines)
+
+def panel_order_filter(kind,now):
+    # Fixed SQL fragments only. All values are bound separately.
+    if kind=='cooking': return "status='cooking' AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",()
+    if kind=='scheduled': return "status='scheduled' AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",()
+    if kind=='ready': return "status='ready' AND ready_at>=%s AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",(now-86400,)
+    if kind=='late': return "status IN ('scheduled','cooking') AND NOT refund_hold AND customer_received_at IS NULL AND COALESCE(refund_decision,'')<>'cancel' AND target_at<%s",(now-300,)
+    if kind=='hold': return 'refund_hold',()
+    if kind=='refunds': return 'refund_minor>0',()
+    raise ValueError('Unknown order filter')
+
+def panel_read_orders(admin,kind,page):
+    clause,params=panel_order_filter(kind,time.time()); size=5
+    with db_conn() as conn,conn.cursor() as cur:
+        cur.execute('SELECT * FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR %s) AND ('+clause+') ORDER BY '+('COALESCE(ready_at,paid_at) DESC' if kind in ('ready','refunds') else 'COALESCE(target_at,paid_at)')+',order_no LIMIT %s OFFSET %s',(admin,*params,size+1,(page-1)*size))
+        return cur.fetchall()
+
+def panel_get_order(admin,number):
+    with db_conn() as conn,conn.cursor() as cur:
+        cur.execute('SELECT * FROM orders WHERE order_no=%s AND paid_at IS NOT NULL AND (NOT test_order OR %s)',(number,admin)); return cur.fetchone()
+
+def panel_order_text(o):
+    labels={'cooking':'⏳ Готовится','scheduled':'📅 Предзаказ','ready':'✅ Готов'}
+    status=labels.get(o['status'],o['status'])
+    if o.get('refund_hold'): status='🛑 Ожидает решения о возврате'
+    if o.get('refund_decision')=='cancel': status='🛑 Приготовление отменено'
+    lines=[order_test_prefix(o)+f'Заказ №{o["order_no"]} · {status}',f'Оплачено: {o["total_sum"]} ₽']
+    if o.get('target_at'): lines.append('Готовность: '+saratov_now(o['target_at']).strftime('%d.%m %H:%M'))
+    if o.get('remind_at') and o['status']=='scheduled': lines.append('Начало приготовления: '+saratov_now(o['remind_at']).strftime('%d.%m %H:%M'))
+    if o.get('ready_at'): lines.append('Бариста отметил готовым: '+saratov_now(o['ready_at']).strftime('%d.%m %H:%M'))
+    if o.get('customer_received_at'): lines.append('Клиент подтвердил получение: '+saratov_now(o['customer_received_at']).strftime('%d.%m %H:%M'))
+    if o.get('refund_minor'): lines.append('Возврат: '+format_money(o['refund_minor'],'RUB'))
+    return '\n'.join(lines)+'\n\n'+order_text(o)
+
+def panel_command_result(uid,chat,cmd,args=''):
+    # Call actual command handlers, not a second implementation of financial/ops logic.
+    captured=[]
+    def respond(_chat,text,markup=None): captured.append(str(text))
+    message=panel_context(uid,chat)
+    if cmd in ('load','service','test','refund_decision'): operations_command(message,cmd,args,respond=respond)
+    else: admin_command(message,cmd,args,respond=respond)
+    return '\n\n'.join(captured) or 'Действие недоступно.'
+
+def panel_report_view(text,back,refresh=None,index=0):
+    parts=split_message(text,limit=3000); index=max(0,min(index,len(parts)-1)); rows=[]
+    if len(parts)>1:
+        nav=[]
+        if index: nav.append(panel_button('◀️','report',text,back,refresh,index-1))
+        if index+1<len(parts): nav.append(panel_button('▶️','report',text,back,refresh,index+1))
+        rows.append(nav)
+    if refresh: rows.append([panel_button('🔄 Обновить',*refresh)])
+    rows+=panel_back(*back)
+    return (parts[index]+(f'\n\nСтраница {index+1}/{len(parts)}' if len(parts)>1 else ''),rows)
+
+def panel_confirm(title,cmd,args,back):
+    return ('Подтвердите действие:\n'+title,[[panel_button('✅ Подтвердить','execute',cmd,args,back)],[panel_button('❌ Отмена','page',*back)]]+panel_back())
+
+def panel_page(uid,chat,page,*args):
+    admin=is_admin(uid,chat)
+    if not can_ready(uid,chat): raise PermissionError('Panel access denied')
+    if not admin and page not in ('main','orders','orderlist','order','load','loadgroup','loadduration','service','servicegroup'): raise PermissionError('Admin only')
+    if page=='main':
+        with db_conn() as conn,conn.cursor() as cur:
+            s=ops_state(cur); cur.execute("SELECT count(*) AS n FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR %s) AND (status IN ('cooking','scheduled') OR refund_hold) AND COALESCE(refund_decision,'')<>'cancel'",(admin,)); active=cur.fetchone()['n']
+            stopped=len(strict_stoplist(cur)) if admin else None
+            enabled=accepting_orders(cur)
+        text='☕ Calido Coffee · '+('Администрирование' if admin else 'Рабочая панель')+'\nВерсия 2.2.1\n\n'+f'📦 Незавершённых заказов: {active}\n'+(f'🛑 Позиций в стопе: {stopped}\n' if admin else '')+('🟢 Общий приём разрешён (по графику)' if enabled else '🔴 Общий приём заблокирован')+'\n\n'+panel_ops_text(s,admin)
+        rows=[[panel_button('📦 Заказы','page','orders')]]
+        if admin: rows[0].append(panel_button('🛑 Стоп-лист','page','stop'))
+        rows.append([panel_button('⏱ Загрузка','page','load'),panel_button('🟢 Приём заказов','page','service')])
+        if admin: rows.extend([[panel_button('💳 Финансы','page','finance'),panel_button('🧪 Тестовый режим','page','test')],[panel_button('📊 Диагностика','page','diagnostics'),panel_button('⚙️ Настройки','page','settings')]])
+        rows.append([panel_button('🔄 Обновить','page','main')]); return text,rows
+    if page=='orders':
+        kinds=['cooking','scheduled','ready','late']+(['hold','refunds'] if admin else [])
+        return '📦 Заказы\nВыберите раздел:',[[panel_button(PANEL_ORDERS[k],'page','orderlist',k,1)] for k in kinds]+panel_back()
+    if page=='orderlist':
+        kind,num=args; num=max(1,min(int(num),10000))
+        if not admin and kind in ('hold','refunds'): raise PermissionError('Admin only')
+        found=panel_read_orders(admin,kind,num); rows=[]; lines=[PANEL_ORDERS[kind]+f' · стр. {num}']
+        for o in found[:5]:
+            n=o['order_no']; label=f'№{n} · {o["total_sum"]} ₽'+(' · тест' if o.get('test_order') else '')
+            if o.get('target_at'): label+=' · '+saratov_now(o['target_at']).strftime('%d.%m %H:%M')
+            rows.append([panel_button(label,'page','order',n,kind,num)])
+        if not found: lines.append('Заказов нет на этой странице.')
+        nav=[]
+        if num>1: nav.append(panel_button('◀️','page','orderlist',kind,num-1))
+        if len(found)>5 and num<10000: nav.append(panel_button('▶️','page','orderlist',kind,num+1))
+        if nav: rows.append(nav)
+        rows.append([panel_button('🔄 Обновить','page','orderlist',kind,num)])
+        return '\n'.join(lines),rows+panel_back('orders')
+    if page=='order':
+        n,kind,num=args; back=('orderlist',kind,num); o=panel_get_order(admin,n)
+        if not o: return 'Заказ не найден.',panel_back(*back)
+        rows=[]
+        if o['status']=='cooking' and not o['refund_hold'] and o.get('refund_decision')!='cancel': rows.append([panel_button('✅ Отметить готовым','confirm',f'Заказ №{n} действительно готов? Клиент получит уведомление.','ready',str(n),back)])
+        if admin and o.get('refund_hold'):
+            rows.extend([[panel_button('Продолжить без повторной оплаты','confirm',f'Разрешить выдачу заказа №{n} без повторной оплаты?','refund_decision',f'{n} continue',back)],[panel_button('Отменить приготовление','confirm',f'Отменить приготовление заказа №{n}? Возврат уже зарегистрирован.','refund_decision',f'{n} cancel',back)]])
+        rows.append([panel_button('🔄 Обновить','page','order',n,kind,num)])
+        # Full receipt can exceed Telegram's text limit; preserve all pages with action buttons on summary.
+        text=panel_order_text(o); parts=split_message(text,limit=3000)
+        if len(parts)>1: rows.append([panel_button('📄 Полный состав','report',text,('order',n,kind,num),None,0)])
+        return parts[0]+('\n… полный состав по кнопке ниже' if len(parts)>1 else ''),rows+panel_back(*back)
+    if page in ('stop','stopcat','stopshow'):
+        with db_conn() as conn,conn.cursor() as cur: stopped=strict_stoplist(cur)
+        if page=='stop':
+            rows=[[panel_button(label,'page','stopcat',key) for key,label in list(CATEGORY_LABELS.items())[i:i+2]] for i in range(0,len(CATEGORY_LABELS),2)]
+            rows.extend([[panel_button('📋 Что сейчас в стопе','page','stopshow')],[panel_button('🗑 Очистить весь стоп-лист','confirm','Вернуть все позиции в меню?','stop_clear','',('stop',))]])
+            return f'🛑 Стоп-лист\nПозиций в стопе: {len(stopped)}',rows+panel_back()
+        if page=='stopshow':
+            text='🛑 Сейчас в стопе:\n'+('\n'.join('🔴 '+MENU_CATALOG[p]['title'] for p in sorted(stopped) if p in MENU_CATALOG) or 'Пусто.')
+            return panel_report_view(text,('stop',),('page','stopshow'))
+        cat=args[0]
+        if cat not in CATEGORY_LABELS: raise ValueError('Unknown category')
+        return CATEGORY_LABELS[cat]+'\n🔴 В стопе · 🟢 В меню',[[panel_button(('🔴 ' if p in stopped else '🟢 ')+v['title'],'stop_set',cat,p,p not in stopped)] for p,v in MENU_CATALOG.items() if v['category']==cat]+panel_back('stop')
+    if page in ('load','service','loadgroup','servicegroup','loadduration','test'):
+        with db_conn() as conn,conn.cursor() as cur: s=ops_state(cur)
+        status=panel_ops_text(s,admin)
+        if page in ('load','service'):
+            return ('⏱ Загрузка' if page=='load' else '🟢 Приём заказов')+'\n\n'+status+'\n\nВыберите направление:',[[panel_button(label,'page',page+'group',g)] for g,label in PANEL_GROUPS.items()]+panel_back()
+        if page=='loadgroup':
+            g=args[0]; rows=[[panel_button('0 мин.','confirm',PANEL_GROUPS[g]+': обычная загрузка','load',g+' 0',('load',))]]
+            rows.append([panel_button(f'+{m} мин.','page','loadduration',g,m) for m in (5,10,20)])
+            return PANEL_GROUPS[g]+'\nДополнительное время приготовления:\n\n'+status,rows+panel_back('load')
+        if page=='loadduration':
+            g,m=args; return f'{PANEL_GROUPS[g]} · +{m} мин.\nВыберите срок:',[[panel_button(f'{d} мин.','confirm',f'{PANEL_GROUPS[g]}: +{m} мин на {d} мин. Оплаченные заказы не изменятся.','load',f'{g} {m} {d}',('load',))] for d in (30,60,120)]+panel_back('loadgroup',g)
+        if page=='servicegroup':
+            g=args[0]; options=[('🛑 На 30 минут','30'),('🛑 На 60 минут','60'),('🛑 На 120 минут','120'),('🌙 До конца дня','day')]+([('🔴 До ручного включения','manual')] if admin else [])+[('🟢 Возобновить','off')]
+            return PANEL_GROUPS[g]+'\n\n'+status,[[panel_button(label,'confirm',PANEL_GROUPS[g]+': '+label+'. Оплаченные заказы не изменятся; глобальные ограничения сохраняются.','service',g+' '+v,('service',))] for label,v in options]+panel_back('service')
+        options=[('На 30 минут','30'),('На 60 минут','60'),('На 120 минут','120'),('До ручного выключения','manual'),('🛑 Выключить','off')]
+        return '🧪 Тестовый режим\n'+('Включён '+panel_until(s['test_until']) if s['test_until'] else 'Выключен')+'\nОплата реальная. Меняется только маршрутизация новых заказов администратора.',[[panel_button(label,'confirm','Тестовый режим: '+label+'. Реальные платежи сохраняются.','test',v,('test',))] for label,v in options]+panel_back()
+    if page=='finance':
+        rows=[[panel_button('Сегодня','read','payments','today',('finance',)),panel_button('Вчера','read','payments','yesterday',('finance',))],[panel_button('Последние 7 дней','read','payments','week',('finance',)),panel_button('Текущий месяц','read','payments','month',('finance',))],[panel_button('📅 Выбрать дату','page','dates')],[panel_button('↩️ Возвраты по заказам','page','orderlist','refunds',1)],[panel_button('⚠️ Проблемные платежи','read','payment_issues','',('finance',))],[panel_button('🔄 Сверка ЮKassa','confirm','Запросить сверку ЮKassa? Деньги не списываются.','reconcile','',('finance',))]]
+        return '💳 Финансы\nОтчёты и сверка платежей. Возвраты оформляются в личном кабинете ЮKassa.',rows+panel_back()
+    if page=='dates':
+        now=saratov_now(); rows=[]
+        for i in range(0,14,2):
+            rows.append([panel_button((now-timedelta(days=j)).strftime('%d.%m.%Y'),'read','payments',(now-timedelta(days=j)).strftime('%Y-%m-%d'),('dates',)) for j in (i,i+1)])
+        return '📅 Выберите дату (последние 14 дней).\nДля любой другой даты: /payments ГГГГ-ММ-ДД',rows+panel_back('finance')
+    if page=='diagnostics':
+        return '📊 Диагностика',[[panel_button(label,'read',cmd,'',('diagnostics',))] for cmd,label in PANEL_REPORTS.items() if cmd!='help']+panel_back()
+    if page=='settings':
+        return '⚙️ Настройки\nДля операций, требующих ввода ID или ручной проверки, сохранены текстовые команды.',[[panel_button('👥 Управление сессиями','page','sessions')],[panel_button('🔐 Защита хранилища','page','storage_settings')],[panel_button('💳 Ручные решения по платежам','page','manual_payment')],[panel_button('📖 Список команд','read','help','',('settings',))]]+panel_back()
+    if page=='sessions': return '👥 Управление сессиями\n/myid — ваш ID\n/revoke_sessions TELEGRAM_ID — отозвать сессии указанного клиента.\nПроверьте ID перед вводом.',panel_back('settings')
+    if page=='storage_settings':
+        return '🔐 Защита хранилища\nВведите свежий фактический замер Railway: /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ.\nРазблокировка возможна только после проверки порога.',[[panel_button('💾 Текущий отчёт','read','storage','',('storage_settings',))],[panel_button('Снять блокировку','confirm','Снять защитную блокировку? Требуется свежий замер ниже 85%.','storage','resume ПОДТВЕРЖДАЮ',('storage_settings',))]]+panel_back('settings')
+    if page=='manual_payment': return '💳 Ручные решения\nСначала сверить платёж в ЮKassa.\n/release_payment КЛЮЧ ПОДТВЕРЖДАЮ — только после проверки, что платёж не состоялся.\n/resolve_payment ID ПОДТВЕРЖДАЮ — отметить аномалию проверенной.\nЭти опасные команды оставлены ручными.',panel_back('settings')
+    raise ValueError('Unknown panel page')
+
+def panel_action(uid,chat,action):
+    admin=is_admin(uid,chat); op,*args=action
+    if not can_ready(uid,chat): raise PermissionError('Panel access denied')
+    if op=='page': return panel_page(uid,chat,*args)
+    if op=='report': return panel_report_view(*args)
+    if op in ('read','confirm','execute'):
+        cmd=args[1] if op=='confirm' else args[0]
+        if cmd not in ('load','service','ready') and not admin: raise PermissionError('Admin only')
+        if op=='confirm': return panel_confirm(*args)
+        if op=='read':
+            cmd,arg,back=args
+            if cmd not in PANEL_REPORTS and cmd!='payments': raise ValueError('Unknown report')
+            return panel_report_view(panel_command_result(uid,chat,cmd,arg),back,('read',cmd,arg,back))
+        cmd,arg,back=args
+        if cmd=='ready':
+            o=mark_staff_ready(uid,number=int(arg),allow_test=admin); text=f'✅ Заказ №{arg} готов. Уведомление в очереди.' if o else 'Заказ уже готов или недоступен для этого действия.'
+        elif cmd=='stop_clear':
+            with db_conn() as conn,conn.cursor() as cur:
+                cur.execute('SELECT pg_advisory_xact_lock(614321772)'); cur.execute('DELETE FROM stop_list'); audit(cur,uid,'stoplist_clear')
+            invalidate_stoplist(); text='Стоп-лист очищен.'
+        elif cmd in ('load','service','test','refund_decision','reconcile','storage'): text=panel_command_result(uid,chat,cmd,arg)
+        else: raise ValueError('Unknown action')
+        return panel_report_view(text,back)
+    if op=='stop_set':
+        if not admin: raise PermissionError('Admin only')
+        cat,pid,desired=args
+        if cat not in CATEGORY_LABELS or pid not in MENU_CATALOG or MENU_CATALOG[pid]['category']!=cat: raise ValueError('Unknown product')
+        with db_conn() as conn,conn.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(614321772)')
+            stop_set_item(cur,uid,pid,desired)
+        invalidate_stoplist(); return panel_page(uid,chat,'stopcat',cat)
+    raise ValueError('Unknown panel action')
+
+def panel_markup(session,rows):
+    markup=InlineKeyboardMarkup(); actions=[]
+    for row in rows:
+        buttons=[]
+        for label,action in row:
+            data=f'ap:{session["sid"]}:{session["revision"]}:{len(actions)}'
+            if len(data.encode())>64: raise ValueError('Callback too long')
+            actions.append(action); buttons.append(InlineKeyboardButton(label,callback_data=data))
+        if buttons: markup.row(*buttons)
+    session['actions']=actions
+    return markup
+
+def panel_open(message):
+    uid=message.from_user.id; chat=message.chat.id
+    if not can_ready(uid,chat): denied_action(uid,'panel'); return
+    text,rows=panel_page(uid,chat,'main')
+    session={'sid':secrets.token_hex(8),'uid':uid,'chat':chat,'message':None,'revision':1,'until':time.monotonic()+PANEL_TTL,'lock':threading.Lock(),'actions':[]}
+    with session['lock']:
+        with PANEL_LOCK:
+            for k,v in list(PANEL_SESSIONS.items()):
+                if v['until']<=time.monotonic() or (v['uid']==uid and v['chat']==chat): PANEL_SESSIONS.pop(k,None)
+            while len(PANEL_SESSIONS)>=PANEL_MAX: PANEL_SESSIONS.popitem(last=False)
+            PANEL_SESSIONS[session['sid']]=session
+        try:
+            sent=bot.send_message(chat,text,reply_markup=panel_markup(session,rows)); session['message']=sent.message_id
+        except Exception:
+            with PANEL_LOCK: PANEL_SESSIONS.pop(session['sid'],None)
+            raise
+
+def panel_callback(call):
+    uid=call.from_user.id; chat=call.message.chat.id
+    if not can_ready(uid,chat): denied_action(uid,'panel'); callback_reply(call,'Нет доступа.'); return
+    match=re.fullmatch(r'ap:([0-9a-f]{16}):([0-9]{1,10}):([0-9]{1,4})',call.data)
+    if not match: callback_reply(call,'Кнопка устарела. Откройте /admin.'); return
+    sid,rev,idx=match.groups(); rev=int(rev); idx=int(idx)
+    with PANEL_LOCK: session=PANEL_SESSIONS.get(sid)
+    if not session or session['uid']!=uid or session['chat']!=chat:
+        callback_reply(call,'Откройте собственную панель /admin.'); return
+    if not session['lock'].acquire(False): callback_reply(call,'Предыдущее действие ещё выполняется.'); return
+    try:
+        with PANEL_LOCK: current=PANEL_SESSIONS.get(sid) is session
+        if not current or session['message']!=call.message.message_id or session['until']<=time.monotonic() or rev!=session['revision'] or idx>=len(session['actions']):
+            callback_reply(call,'Кнопка устарела. Используйте свежую панель /admin.'); return
+        action=session['actions'][idx]; session['revision']+=1; session['actions']=[]; session['until']=time.monotonic()+PANEL_TTL
+        callback_reply(call)
+        try: text,rows=panel_action(uid,chat,action)
+        except Exception as e:
+            report_error('admin_panel',e); text='Не удалось подтвердить результат действия. Проверьте текущее состояние перед повтором.'; rows=panel_back()
+        markup=panel_markup(session,rows)
+        bot.edit_message_text(text,chat,call.message.message_id,reply_markup=markup)
+    finally: session['lock'].release()
 
 
 def sync_default_menu_button(tenure):
@@ -2425,7 +2704,8 @@ def ordinary_update(update):
         call=update.callback_query
         if call and call.message and call.from_user:
             if not take_rate(('callback',call.from_user.id),30): callback_reply(call,'Слишком много действий.'); return
-            if isinstance(call.data,str) and call.data.startswith('sl_'): stop_callback(call)
+            if isinstance(call.data,str) and call.data.startswith('ap:'): panel_callback(call)
+            elif isinstance(call.data,str) and call.data.startswith('sl_'): stop_callback(call)
             elif isinstance(call.data,str) and call.data.startswith('ready_'): ready_callback(call)
             else: callback_reply(call)
             return
@@ -2433,6 +2713,7 @@ def ordinary_update(update):
         if not m or not m.text or not m.from_user or not m.text.startswith('/'): return
         if not take_rate(('command',m.from_user.id),15): return
         first,_,args=m.text.partition(' '); cmd=first[1:].split('@',1)[0].lower(); args=args.strip()
+        if cmd=='admin': panel_open(m); return
         if cmd=='myid': send_text(m.chat.id,f'Ваш Telegram ID: {m.from_user.id}\nID этого чата: {m.chat.id}'); return
         if cmd=='start':
             if m.chat.type!='private': return
