@@ -1,2498 +1,418 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Calido Coffee</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <style>
-        :root {
-            --safe-top: calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px));
-            --safe-bottom: calc(var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px));
-            --sticky-header-height: 110px;
-            --snowflake-color: #d4be98;
-        }
-
-        @media (prefers-color-scheme: dark) {
-            :root {
-                --snowflake-color: #e6d5b8;
-            }
-        }
-
-        html.modal-open,
-        body.modal-open {
-            overflow: hidden;
-            overscroll-behavior: none;
-        }
-
-        body {
-            background-color: var(--tg-theme-bg-color, #ffffff);
-            color: var(--tg-theme-text-color, #000000);
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            margin: 0;
-            padding: calc(12px + var(--safe-top)) 15px calc(90px + var(--safe-bottom)) 15px;
-            -webkit-tap-highlight-color: transparent;
-            position: relative;
-        }
-
-        /* Декоративный слой минималистичных бежевых снежинок */
-        .snow-layer {
-            position: fixed;
-            inset: 0;
-            pointer-events: none;
-            z-index: 900;
-            overflow: hidden;
-        }
-        .modal-snow-layer {
-            position: absolute;
-            inset: 0;
-            pointer-events: none;
-            z-index: 1;
-            overflow: hidden;
-            border-radius: 20px 20px 0 0;
-        }
-        @keyframes snowDrift {
-            0% {
-                transform: translate3d(0, -16px, 0) rotate(var(--snow-rot, 0deg));
-                opacity: 0;
-            }
-            12% {
-                opacity: var(--snow-opacity, 0.25);
-            }
-            50% {
-                transform: translate3d(var(--snow-drift, 10px), 45vh, 0) rotate(calc(var(--snow-rot, 0deg) + 25deg));
-            }
-            88% {
-                opacity: var(--snow-opacity, 0.25);
-            }
-            100% {
-                transform: translate3d(calc(var(--snow-drift, 10px) * -0.5), 92vh, 0) rotate(calc(var(--snow-rot, 0deg) + 50deg));
-                opacity: 0;
-            }
-        }
-
-        .snowflake {
-            position: absolute;
-            color: var(--snowflake-color);
-            user-select: none;
-            line-height: 1;
-            will-change: transform, opacity;
-            animation-name: snowDrift;
-            animation-timing-function: ease-in-out;
-            animation-iteration-count: infinite;
-            animation-fill-mode: both;
-        }
-        .snowflake svg {
-            width: 100%;
-            height: 100%;
-            display: block;
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-            .snowflake {
-                animation: none;
-                transform: rotate(var(--snow-rot, 0deg));
-                opacity: var(--snow-opacity, 0.25);
-            }
-        }
-
-        #menu, #profile, #profile-favs, #profile-history, #checkout {
-            position: relative;
-            z-index: 1;
-        }
-
-        /* Закреплённый верхний блок: приветствие + кнопки + полоса категорий */
-        .fixed-top-header {
-            position: fixed;
-            top: 0;
-            left: 0;
-            right: 0;
-            z-index: 1200;
-            background-color: var(--tg-theme-bg-color, #ffffff);
-            padding: calc(12px + var(--safe-top)) 15px 6px 15px;
-            box-sizing: border-box;
-            box-shadow: 0 6px 12px -6px rgba(0, 0, 0, 0.35);
-        }
-
-        .menu-scroll-content {
-            padding-top: calc(var(--sticky-header-height) - var(--safe-top) - 4px);
-        }
-        
-        /* Шапка с приветствием и круглыми кнопками вида / профиля */
-        .top-bar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 6px;
-            gap: 8px;
-        }
-        .top-bar h2 {
-            margin: 0;
-            font-size: 19px;
-            line-height: 1.2;
-            min-width: 0;
-            flex: 1 1 auto;
-        }
-        @media (max-width: 375px) {
-            .top-bar h2 {
-                font-size: 17px;
-            }
-        }
-        .top-actions {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-shrink: 0;
-        }
-        .top-circle-btn {
-            position: relative;
-            background-color: var(--tg-theme-secondary-bg-color, #f0f0f0);
-            color: var(--tg-theme-text-color, #000);
-            border: 1px solid rgba(128, 128, 128, 0.18);
-            width: 36px;
-            height: 36px;
-            border-radius: 50%;
-            font-size: 16px;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-            box-sizing: border-box;
-        }
-        .top-circle-btn svg {
-            width: 17px;
-            height: 17px;
-            display: block;
-        }
-
-        /* Деликатный контур для тёмной темы / AMOLED */
-        @media (prefers-color-scheme: dark) {
-            .top-circle-btn {
-                border-color: rgba(255, 255, 255, 0.14);
-                box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-            }
-        }
-        
-        /* Информационная плашка о работе кухни и кофейни */
-        .schedule-banner {
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            color: var(--tg-theme-hint-color, #666);
-            font-size: 12px;
-            padding: 10px 12px;
-            border-radius: 10px;
-            margin-bottom: 12px;
-            line-height: 1.4;
-            border-left: 4px solid #3e2723;
-        }
-        .schedule-banner strong { color: var(--tg-theme-text-color, #000); }
-        .schedule-banner.closed-alert {
-            border-left-color: #d32f2f;
-            background-color: rgba(211, 47, 47, 0.08);
-            color: #d32f2f;
-        }
-
-        /* Живая плашка активного заказа */
-        .live-order-card {
-            background-color: rgba(62, 39, 35, 0.08);
-            border: 1px solid #3e2723;
-            border-radius: 12px;
-            padding: 12px 14px;
-            margin-bottom: 14px;
-            cursor: pointer;
-        }
-        .live-order-card.ready {
-            background-color: rgba(46, 125, 50, 0.12);
-            border-color: #2e7d32;
-        }
-        .live-order-title {
-            font-weight: bold;
-            font-size: 14px;
-            margin-bottom: 4px;
-            display: block;
-        }
-        .live-order-sub {
-            font-size: 12px;
-            color: var(--tg-theme-hint-color, #666);
-            display: block;
-        }
-
-        /* Горизонтальная лента разделов с динамическим затуханием */
-        .categories-wrap {
-            position: relative;
-            background-color: var(--tg-theme-bg-color, #ffffff);
-        }
-        .categories-wrap::before,
-        .categories-wrap::after {
-            content: "";
-            position: absolute;
-            top: 0;
-            bottom: 0;
-            width: 24px;
-            pointer-events: none;
-            opacity: 0;
-            transition: opacity 0.18s ease;
-            z-index: 2;
-        }
-        .categories-wrap::before {
-            left: 0;
-            background: linear-gradient(to left, rgba(255, 255, 255, 0), var(--tg-theme-bg-color, #ffffff));
-        }
-        .categories-wrap::after {
-            right: 0;
-            background: linear-gradient(to right, rgba(255, 255, 255, 0), var(--tg-theme-bg-color, #ffffff));
-        }
-        .categories-wrap.can-scroll-left::before {
-            opacity: 1;
-        }
-        .categories-wrap.can-scroll-right::after {
-            opacity: 1;
-        }
-        .categories {
-            display: flex;
-            overflow-x: auto;
-            gap: 8px;
-            padding: 8px 24px 8px 0;
-            -webkit-overflow-scrolling: touch;
-        }
-        .categories::-webkit-scrollbar { display: none; }
-        .cat-btn {
-            background-color: var(--tg-theme-secondary-bg-color, #f0f0f0);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            padding: 8px 14px;
-            border-radius: 20px;
-            white-space: nowrap;
-            font-weight: 500;
-            font-size: 14px;
-            cursor: pointer;
-            transition: 0.2s;
-            flex-shrink: 0;
-        }
-        .cat-btn.active {
-            background-color: #3e2723;
-            color: #ffffff;
-        }
-
-        /* Контейнер меню: сетка 2 в ряд по умолчанию */
-        .items-grid {
-            display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 12px;
-        }
-        .items-list {
-            display: block;
-        }
-
-        /* Карточки товаров в сетке (2 в ряд) */
-        .grid-card {
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            border-radius: 14px;
-            padding: 10px;
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            cursor: pointer;
-            box-sizing: border-box;
-        }
-        .grid-card.disabled-item {
-            opacity: 0.55;
-            cursor: not-allowed;
-        }
-        .grid-card img {
-            width: 100%;
-            aspect-ratio: 4 / 3;
-            height: auto;
-            border-radius: 10px;
-            object-fit: cover;
-            margin-bottom: 8px;
-            display: block;
-        }
-        .grid-card-title {
-            font-weight: bold;
-            font-size: 14px;
-            line-height: 1.25;
-            margin-bottom: 3px;
-            display: block;
-        }
-        .grid-card-desc {
-            font-size: 11px;
-            color: var(--tg-theme-hint-color, #888);
-            margin-bottom: 6px;
-            display: block;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-        .grid-card-price {
-            font-weight: 700;
-            font-size: 14px;
-            margin-bottom: 8px;
-            display: block;
-        }
-        .grid-open-btn {
-            width: 100%;
-            background-color: var(--tg-theme-bg-color, #ffffff);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            border-radius: 10px;
-            padding: 8px 10px;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            box-sizing: border-box;
-        }
-        .grid-open-btn.in-cart {
-            background-color: #3e2723;
-            color: #ffffff;
-        }
-        .grid-open-btn.disabled-btn {
-            background-color: rgba(128, 128, 128, 0.2);
-            color: var(--tg-theme-hint-color, #888888);
-            font-weight: 500;
-        }
-
-        /* Карточки товаров в списке */
-        .item {
-            display: flex;
-            align-items: center;
-            margin-bottom: 15px;
-            padding-bottom: 15px;
-            border-bottom: 1px solid var(--tg-theme-secondary-bg-color, #eee);
-            cursor: pointer;
-        }
-        .item.disabled-item {
-            opacity: 0.55;
-            cursor: not-allowed;
-        }
-        .item img {
-            width: 75px;
-            height: 75px;
-            border-radius: 12px;
-            object-fit: cover;
-            margin-right: 15px;
-            flex-shrink: 0;
-        }
-        .item-info { flex-grow: 1; padding-right: 10px; min-width: 0; }
-        .item-title { font-weight: bold; font-size: 15px; margin-bottom: 4px; display: block; }
-        .item-desc { font-size: 12px; color: var(--tg-theme-hint-color, #888); margin-bottom: 6px; display: block; }
-        .item-price { font-weight: 600; font-size: 15px; display: block; }
-        
-        .open-btn {
-            background-color: var(--tg-theme-secondary-bg-color, #f0f0f0);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            border-radius: 18px;
-            padding: 8px 14px;
-            font-size: 13px;
-            font-weight: 600;
-            cursor: pointer;
-            white-space: nowrap;
-        }
-        .open-btn.in-cart {
-            background-color: #3e2723;
-            color: #ffffff;
-        }
-        .open-btn.disabled-btn {
-            background-color: #e0e0e0;
-            color: #888888;
-            font-weight: 500;
-            font-size: 12px;
-        }
-
-        /* Модальное окно карточки товара (шторка снизу) */
-        .modal-overlay {
-            display: none;
-            position: fixed;
-            top: 0; left: 0; right: 0; bottom: 0;
-            background: rgba(0, 0, 0, 0.55);
-            z-index: 2000;
-            align-items: flex-end;
-            overscroll-behavior: none;
-        }
-        .modal-overlay.active { display: flex; }
-        .modal-card {
-            background-color: var(--tg-theme-bg-color, #ffffff);
-            color: var(--tg-theme-text-color, #000000);
-            width: 100%;
-            max-height: 88vh;
-            border-radius: 20px 20px 0 0;
-            padding: 20px;
-            padding-bottom: calc(20px + var(--safe-bottom));
-            box-sizing: border-box;
-            overflow-y: auto;
-            overscroll-behavior: contain;
-            -webkit-overflow-scrolling: touch;
-            position: relative;
-            z-index: 2001;
-            animation: slideUp 0.2s ease-out;
-        }
-        #modal-body {
-            position: relative;
-            z-index: 2;
-        }
-        @keyframes slideUp {
-            from { transform: translateY(100%); }
-            to { transform: translateY(0); }
-        }
-        .modal-close {
-            position: sticky;
-            top: 0;
-            float: right;
-            background: rgba(0, 0, 0, 0.55);
-            color: #ffffff;
-            border: none;
-            border-radius: 50%;
-            width: 32px;
-            height: 32px;
-            font-size: 18px;
-            font-weight: bold;
-            cursor: pointer;
-            z-index: 10;
-            backdrop-filter: blur(6px);
-        }
-        .modal-img {
-            width: 100%;
-            height: 190px;
-            object-fit: cover;
-            border-radius: 14px;
-            margin-bottom: 12px;
-        }
-        .modal-title { font-size: 20px; font-weight: bold; margin: 0 0 6px 0; }
-        .modal-desc { font-size: 13px; color: var(--tg-theme-hint-color, #777); margin-bottom: 10px; line-height: 1.4; }
-        
-        .kbju-box {
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            border-radius: 10px;
-            padding: 8px 12px;
-            font-size: 12px;
-            color: var(--tg-theme-hint-color, #666);
-            margin-bottom: 14px;
-            line-height: 1.4;
-        }
-        .kbju-box strong { color: var(--tg-theme-text-color, #000); }
-
-        /* Секции модификаторов в карточке */
-        .mod-section { margin-bottom: 16px; }
-        .mod-title { font-size: 14px; font-weight: 600; margin-bottom: 8px; display: block; }
-        .chips { display: flex; flex-wrap: wrap; gap: 8px; }
-        .chip {
-            background-color: var(--tg-theme-secondary-bg-color, #f0f0f0);
-            color: var(--tg-theme-text-color, #000);
-            border: 1px solid transparent;
-            border-radius: 10px;
-            padding: 7px 12px;
-            font-size: 13px;
-            font-weight: 500;
-            cursor: pointer;
-        }
-        .chip.active {
-            background-color: #3e2723;
-            color: #ffffff;
-        }
-
-        .mod-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            padding: 10px 14px;
-            border-radius: 12px;
-            margin-bottom: 12px;
-        }
-        .mod-row-title { font-size: 14px; font-weight: 600; }
-        .mod-row-sub { font-size: 11px; color: var(--tg-theme-hint-color, #888); display: block; }
-
-        /* Кнопки плюс и минус */
-        .controls {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .ctrl-btn {
-            background-color: var(--tg-theme-bg-color, #ffffff);
-            color: var(--tg-theme-text-color, #000);
-            border: 1px solid #ddd;
-            border-radius: 50%;
-            width: 30px;
-            height: 30px;
-            font-size: 18px;
-            font-weight: bold;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
-        }
-        .ctrl-btn.plus {
-            background-color: #3e2723;
-            color: #ffffff;
-            border-color: #3e2723;
-        }
-        .item-count {
-            font-weight: bold;
-            font-size: 15px;
-            min-width: 18px;
-            text-align: center;
-        }
-
-        /* Нижний ряд кнопок в модалке: Избранное + В корзину */
-        .modal-actions-row {
-            display: flex;
-            gap: 10px;
-            margin-top: 10px;
-        }
-        .fav-toggle-btn {
-            background-color: var(--tg-theme-secondary-bg-color, #f0f0f0);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            border-radius: 12px;
-            width: 52px;
-            font-size: 20px;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-        }
-        .add-modal-btn {
-            flex-grow: 1;
-            background-color: #3e2723;
-            color: #ffffff;
-            border: none;
-            border-radius: 12px;
-            padding: 15px;
-            font-size: 16px;
-            font-weight: bold;
-            cursor: pointer;
-        }
-
-        /* Экраны */
-        #checkout, #profile, #profile-favs, #profile-history { display: none; }
-
-        .checkout-block {
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            padding: 15px;
-            border-radius: 12px;
-            margin-bottom: 15px;
-        }
-        select {
-            width: 100%;
-            padding: 10px;
-            border-radius: 8px;
-            border: 1px solid #ccc;
-            margin-top: 10px;
-            font-size: 15px;
-            background-color: var(--tg-theme-bg-color, #fff);
-            color: var(--tg-theme-text-color, #000);
-        }
-        .prep-time-hint {
-            font-size: 13px;
-            color: var(--tg-theme-hint-color, #666);
-            margin-top: 8px;
-            display: block;
-        }
-        .back-btn {
-            background: none;
-            border: none;
-            color: var(--tg-theme-link-color, #3390ec);
-            font-size: 16px;
-            padding: 0;
-            margin-bottom: 15px;
-            cursor: pointer;
-        }
-        .cart-item {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 10px 0;
-            border-bottom: 1px solid var(--tg-theme-secondary-bg-color, #eee);
-        }
-        .cart-item-info { flex-grow: 1; padding-right: 10px; }
-        .cart-item-title { font-size: 14px; font-weight: 600; display: block; margin-bottom: 3px; }
-        .cart-item-price { font-size: 13px; color: var(--tg-theme-hint-color, #777); }
-        .cart-stop-warn {
-            display: inline-block;
-            margin-top: 4px;
-            font-size: 12px;
-            font-weight: 600;
-            color: #d32f2f;
-        }
-
-        /* Элементы Личного кабинета */
-        .profile-section-title {
-            font-size: 16px;
-            font-weight: bold;
-            margin: 18px 0 10px 0;
-            display: flex;
-            align-items: center;
-            gap: 6px;
-        }
-        .profile-menu-list {
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            margin-top: 16px;
-        }
-        .profile-nav-btn {
-            width: 100%;
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            border-radius: 14px;
-            padding: 15px 16px;
-            font-size: 15px;
-            font-weight: 600;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            cursor: pointer;
-            text-align: left;
-            box-sizing: border-box;
-        }
-        .profile-nav-left {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .profile-nav-right {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            color: var(--tg-theme-hint-color, #888);
-            font-size: 14px;
-            font-weight: 500;
-        }
-        .profile-tips-btn {
-            width: 100%;
-            background-color: #3e2723;
-            color: #ffffff;
-            border: none;
-            border-radius: 14px;
-            padding: 15px 16px;
-            font-size: 15px;
-            font-weight: 600;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            gap: 8px;
-            cursor: pointer;
-            margin-top: 18px;
-            box-sizing: border-box;
-        }
-        .reviews-row {
-            display: flex;
-            gap: 10px;
-            margin-top: 10px;
-        }
-        .review-btn {
-            flex: 1;
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            color: var(--tg-theme-text-color, #000);
-            border: none;
-            border-radius: 12px;
-            padding: 11px 10px;
-            font-size: 13px;
-            font-weight: 600;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 6px;
-        }
-
-        /* Карточки внутри Избранного и Истории */
-        .profile-card {
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            border-radius: 12px;
-            padding: 12px 14px;
-            margin-bottom: 10px;
-        }
-        .fav-card {
-            display: flex;
-            gap: 12px;
-            align-items: center;
-        }
-        .fav-card img {
-            width: 68px;
-            height: 68px;
-            border-radius: 10px;
-            object-fit: cover;
-            flex-shrink: 0;
-        }
-        .fav-card-content {
-            flex-grow: 1;
-            min-width: 0;
-        }
-        .profile-card-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 6px;
-            font-size: 12px;
-            color: var(--tg-theme-hint-color, #777);
-        }
-        .profile-card-body {
-            font-size: 14px;
-            font-weight: 500;
-            line-height: 1.4;
-            margin-bottom: 8px;
-        }
-        .profile-card-actions {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 8px;
-        }
-        .action-small-btn {
-            background-color: #3e2723;
-            color: #ffffff;
-            border: none;
-            border-radius: 10px;
-            padding: 7px 12px;
-            font-size: 13px;
-            font-weight: 600;
-            cursor: pointer;
-        }
-        .remove-small-btn {
-            background: none;
-            border: none;
-            color: #d32f2f;
-            font-size: 13px;
-            cursor: pointer;
-            padding: 6px 6px;
-        }
-        .empty-hint {
-            font-size: 13px;
-            color: var(--tg-theme-hint-color, #888);
-            background-color: var(--tg-theme-secondary-bg-color, #f4f4f5);
-            padding: 14px;
-            border-radius: 12px;
-            text-align: center;
-        }
-        
-        #debug-status {
-            margin-top: 12px;
-            font-size: 13px;
-            color: #d32f2f;
-            white-space: pre-wrap;
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-myL6penpuYl6NhuImU2epkW8Snie350YOt/0hajemlw='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
+<title>Calido Coffee</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root {--safe-top:calc(var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px));--safe-bottom:calc(var(--tg-safe-area-inset-bottom,0px) + var(--tg-content-safe-area-inset-bottom,0px));--sticky-header-height:110px;--snowflake-color:#d4be98}
+@media(prefers-color-scheme:dark){:root{--snowflake-color:#e6d5b8}}
+html.modal-open,body.modal-open{overflow:hidden;overscroll-behavior:none}
+body{background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:calc(12px + var(--safe-top)) 15px calc(90px + var(--safe-bottom)) 15px;-webkit-tap-highlight-color:transparent;position:relative}
+.snow-layer{position:fixed;inset:0;pointer-events:none;z-index:900;overflow:hidden}
+.modal-snow-layer{position:absolute;inset:0;pointer-events:none;z-index:1;overflow:hidden;border-radius:20px 20px 0 0}
+@keyframes snowDrift{0%{transform:translate3d(0,-16px,0) rotate(var(--snow-rot,0deg));opacity:0}12%{opacity:var(--snow-opacity,.25)}50%{transform:translate3d(var(--snow-drift,10px),45vh,0) rotate(calc(var(--snow-rot,0deg) + 25deg))}88%{opacity:var(--snow-opacity,.25)}100%{transform:translate3d(calc(var(--snow-drift,10px) * -0.5),92vh,0) rotate(calc(var(--snow-rot,0deg) + 50deg));opacity:0}}
+.snowflake{position:absolute;color:var(--snowflake-color);user-select:none;line-height:1;will-change:transform,opacity;animation-name:snowDrift;animation-timing-function:ease-in-out;animation-iteration-count:infinite;animation-fill-mode:both}
+.snowflake svg{width:100%;height:100%;display:block}
+@media(prefers-reduced-motion:reduce){.snowflake{animation:none;transform:rotate(var(--snow-rot,0deg));opacity:var(--snow-opacity,.25)}}
+#menu,#profile,#profile-favs,#profile-history,#checkout{position:relative;z-index:1}
+.fixed-top-header{position:fixed;top:0;left:0;right:0;z-index:1200;background-color:var(--tg-theme-bg-color,#fff);padding:calc(12px + var(--safe-top)) 15px 6px;box-sizing:border-box;box-shadow:0 6px 12px -6px rgba(0,0,0,.35)}
+.menu-scroll-content{padding-top:calc(var(--sticky-header-height) - var(--safe-top) - 4px)}
+.top-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px}
+.top-bar h2{margin:0;font-size:19px;line-height:1.2;min-width:0;flex:1 1 auto}
+@media(max-width:375px){.top-bar h2{font-size:17px}}
+.top-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.top-circle-btn{position:relative;background-color:var(--tg-theme-secondary-bg-color,#f0f0f0);color:var(--tg-theme-text-color,#000);border:1px solid rgba(128,128,128,.18);width:36px;height:36px;border-radius:50%;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-sizing:border-box}
+.top-circle-btn svg{width:17px;height:17px;display:block}
+@media(prefers-color-scheme:dark){.top-circle-btn{border-color:rgba(255,255,255,.14);box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}}
+.schedule-banner{background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);color:var(--tg-theme-hint-color,#666);font-size:12px;padding:10px 12px;border-radius:10px;margin-bottom:12px;line-height:1.4;border-left:4px solid #3e2723}
+.schedule-banner strong{color:var(--tg-theme-text-color,#000)}
+.schedule-banner.closed-alert{border-left-color:#d32f2f;background-color:rgba(211,47,47,.08);color:#d32f2f}
+.live-order-card{background-color:rgba(62,39,35,.08);border:1px solid #3e2723;border-radius:12px;padding:12px 14px;margin-bottom:14px;cursor:pointer}
+.live-order-card.ready{background-color:rgba(46,125,50,.12);border-color:#2e7d32}
+.live-order-title{font-weight:bold;font-size:14px;margin-bottom:4px;display:block}
+.live-order-sub{font-size:12px;color:var(--tg-theme-hint-color,#666);display:block}
+.categories-wrap{position:relative;background-color:var(--tg-theme-bg-color,#fff)}
+.categories-wrap::before,.categories-wrap::after{content:"";position:absolute;top:0;bottom:0;width:24px;pointer-events:none;opacity:0;transition:opacity .18s ease;z-index:2}
+.categories-wrap::before{left:0;background:linear-gradient(to left,rgba(255,255,255,0),var(--tg-theme-bg-color,#fff))}
+.categories-wrap::after{right:0;background:linear-gradient(to right,rgba(255,255,255,0),var(--tg-theme-bg-color,#fff))}
+.categories-wrap.can-scroll-left::before,.categories-wrap.can-scroll-right::after{opacity:1}
+.categories{display:flex;overflow-x:auto;gap:8px;padding:8px 24px 8px 0;-webkit-overflow-scrolling:touch}
+.categories::-webkit-scrollbar{display:none}
+.cat-btn{background-color:var(--tg-theme-secondary-bg-color,#f0f0f0);color:var(--tg-theme-text-color,#000);border:none;padding:8px 14px;border-radius:20px;white-space:nowrap;font-weight:500;font-size:14px;cursor:pointer;transition:.2s;flex-shrink:0}
+.cat-btn.active{background-color:#3e2723;color:#fff}
+.items-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.items-list{display:block}
+.grid-card{background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);border-radius:14px;padding:10px;display:flex;flex-direction:column;justify-content:space-between;cursor:pointer;box-sizing:border-box;min-width:0}
+.grid-card.disabled-item,.item.disabled-item{opacity:.55;cursor:not-allowed}
+.grid-card img{width:100%;aspect-ratio:4/3;height:auto;border-radius:10px;object-fit:cover;margin-bottom:8px;display:block}
+.grid-card-title{font-weight:bold;font-size:14px;line-height:1.25;margin-bottom:3px;display:block}
+.grid-card-desc{font-size:11px;color:var(--tg-theme-hint-color,#888);margin-bottom:6px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid-card-price{font-weight:700;font-size:14px;margin-bottom:8px;display:block}
+.grid-open-btn{width:100%;background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);border:none;border-radius:10px;padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer;box-sizing:border-box}
+.grid-open-btn.in-cart,.open-btn.in-cart{background-color:#3e2723;color:#fff}
+.grid-open-btn.disabled-btn{background-color:rgba(128,128,128,.2);color:var(--tg-theme-hint-color,#888);font-weight:500}
+.item{display:flex;align-items:center;margin-bottom:15px;padding-bottom:15px;border-bottom:1px solid var(--tg-theme-secondary-bg-color,#eee);cursor:pointer}
+.item img{width:75px;height:75px;border-radius:12px;object-fit:cover;margin-right:15px;flex-shrink:0}
+.item-info{flex-grow:1;padding-right:10px;min-width:0}
+.item-title{font-weight:bold;font-size:15px;margin-bottom:4px;display:block}
+.item-desc{font-size:12px;color:var(--tg-theme-hint-color,#888);margin-bottom:6px;display:block}
+.item-price{font-weight:600;font-size:15px;display:block}
+.open-btn{background-color:var(--tg-theme-secondary-bg-color,#f0f0f0);color:var(--tg-theme-text-color,#000);border:none;border-radius:18px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+.open-btn.disabled-btn{background-color:#e0e0e0;color:#888;font-weight:500;font-size:12px}
+.modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2000;align-items:flex-end;overscroll-behavior:none}
+.modal-overlay.active{display:flex}
+.modal-card{background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);width:100%;max-height:88vh;border-radius:20px 20px 0 0;padding:20px;padding-bottom:calc(20px + var(--safe-bottom));box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;position:relative;z-index:2001;animation:slideUp .2s ease-out}
+#modal-body{position:relative;z-index:2}
+@keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+.modal-close{position:sticky;top:0;float:right;background:rgba(0,0,0,.55);color:#fff;border:none;border-radius:50%;width:32px;height:32px;font-size:18px;font-weight:bold;cursor:pointer;z-index:10;backdrop-filter:blur(6px)}
+.modal-img{width:100%;height:190px;object-fit:cover;border-radius:14px;margin-bottom:12px}
+.modal-title{font-size:20px;font-weight:bold;margin:0 0 6px}
+.modal-desc{font-size:13px;color:var(--tg-theme-hint-color,#777);margin-bottom:10px;line-height:1.4}
+.kbju-box{background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);border-radius:10px;padding:8px 12px;font-size:12px;color:var(--tg-theme-hint-color,#666);margin-bottom:14px;line-height:1.4}
+.kbju-box strong{color:var(--tg-theme-text-color,#000)}
+.mod-section{margin-bottom:16px}.mod-title{font-size:14px;font-weight:600;margin-bottom:8px;display:block}.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{background-color:var(--tg-theme-secondary-bg-color,#f0f0f0);color:var(--tg-theme-text-color,#000);border:1px solid transparent;border-radius:10px;padding:7px 12px;font-size:13px;font-weight:500;cursor:pointer}
+.chip.active{background-color:#3e2723;color:#fff}
+.mod-row{display:flex;justify-content:space-between;align-items:center;background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);padding:10px 14px;border-radius:12px;margin-bottom:12px}
+.mod-row-title{font-size:14px;font-weight:600}.mod-row-sub{font-size:11px;color:var(--tg-theme-hint-color,#888);display:block}
+.controls{display:flex;align-items:center;gap:10px}
+.ctrl-btn{background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);border:1px solid #ddd;border-radius:50%;width:30px;height:30px;font-size:18px;font-weight:bold;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.ctrl-btn.plus{background-color:#3e2723;color:#fff;border-color:#3e2723}.item-count{font-weight:bold;font-size:15px;min-width:18px;text-align:center}
+.modal-actions-row{display:flex;gap:10px;margin-top:10px}
+.fav-toggle-btn{background-color:var(--tg-theme-secondary-bg-color,#f0f0f0);color:var(--tg-theme-text-color,#000);border:none;border-radius:12px;width:52px;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.add-modal-btn{flex-grow:1;background-color:#3e2723;color:#fff;border:none;border-radius:12px;padding:15px;font-size:16px;font-weight:bold;cursor:pointer}
+#checkout,#profile,#profile-favs,#profile-history{display:none}
+.checkout-block{background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);padding:15px;border-radius:12px;margin-bottom:15px}
+select{width:100%;padding:10px;border-radius:8px;border:1px solid #ccc;margin-top:10px;font-size:15px;background-color:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);box-sizing:border-box}
+.prep-time-hint{font-size:13px;color:var(--tg-theme-hint-color,#666);margin-top:8px;display:block}.back-btn{background:none;border:none;color:var(--tg-theme-link-color,#3390ec);font-size:16px;padding:0;margin-bottom:15px;cursor:pointer}
+.cart-item{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--tg-theme-secondary-bg-color,#eee)}
+.cart-item-info{flex-grow:1;padding-right:10px}.cart-item-title{font-size:14px;font-weight:600;display:block;margin-bottom:3px}.cart-item-price{font-size:13px;color:var(--tg-theme-hint-color,#777)}
+.cart-stop-warn{display:inline-block;margin-top:4px;font-size:12px;font-weight:600;color:#d32f2f}
+.profile-section-title{font-size:16px;font-weight:bold;margin:18px 0 10px;display:flex;align-items:center;gap:6px}
+.profile-menu-list{display:flex;flex-direction:column;gap:10px;margin-top:16px}
+.profile-nav-btn{width:100%;background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);color:var(--tg-theme-text-color,#000);border:none;border-radius:14px;padding:15px 16px;font-size:15px;font-weight:600;display:flex;justify-content:space-between;align-items:center;cursor:pointer;text-align:left;box-sizing:border-box}
+.profile-nav-left{display:flex;align-items:center;gap:10px}.profile-nav-right{display:flex;align-items:center;gap:8px;color:var(--tg-theme-hint-color,#888);font-size:14px;font-weight:500}
+.profile-tips-btn{width:100%;background-color:#3e2723;color:#fff;border:none;border-radius:14px;padding:15px 16px;font-size:15px;font-weight:600;display:flex;justify-content:center;align-items:center;gap:8px;cursor:pointer;margin-top:18px;box-sizing:border-box}
+.reviews-row{display:flex;gap:10px;margin-top:10px}.review-btn{flex:1;background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);color:var(--tg-theme-text-color,#000);border:none;border-radius:12px;padding:11px 10px;font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px}
+.profile-card{background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);border-radius:12px;padding:12px 14px;margin-bottom:10px}
+.fav-card{display:flex;gap:12px;align-items:center}.fav-card img{width:68px;height:68px;border-radius:10px;object-fit:cover;flex-shrink:0}.fav-card-content{flex-grow:1;min-width:0}
+.profile-card-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:12px;color:var(--tg-theme-hint-color,#777)}
+.profile-card-body{font-size:14px;font-weight:500;line-height:1.4;margin-bottom:8px;overflow-wrap:anywhere}
+.profile-card-actions{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.action-small-btn{background-color:#3e2723;color:#fff;border:none;border-radius:10px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}.remove-small-btn{background:none;border:none;color:#d32f2f;font-size:13px;cursor:pointer;padding:6px}
+.empty-hint{font-size:13px;color:var(--tg-theme-hint-color,#888);background-color:var(--tg-theme-secondary-bg-color,#f4f4f5);padding:14px;border-radius:12px;text-align:center;grid-column:1/-1}
+#debug-status{margin-top:12px;font-size:13px;color:#d32f2f;white-space:pre-wrap;overflow-wrap:anywhere}
+#fatal{position:fixed;inset:0;z-index:3000;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000);padding:calc(45px + var(--safe-top)) 20px 20px;box-sizing:border-box;text-align:center}
+#fatal[hidden],#fallback-main[hidden],#app-notice[hidden]{display:none}
+#fallback-main{position:fixed;z-index:1500;bottom:calc(12px + var(--safe-bottom));left:15px;right:15px;width:calc(100% - 30px);box-shadow:0 3px 12px #0002}
+#app-notice{margin-bottom:12px;white-space:pre-wrap}
+button:disabled{opacity:.55;cursor:not-allowed}
+</style>
 </head>
 <body>
-    <!-- Фоновый слой зимних снежинок для всех экранов -->
-    <div id="global-snow-layer" class="snow-layer" aria-hidden="true"></div>
-    
-    <!-- Экран меню -->
-    <div id="menu">
-        <div id="fixed-top-header" class="fixed-top-header">
-            <div class="top-bar">
-                <h2 id="greeting">Привет! 👋</h2>
-                <div class="top-actions">
-                    <button id="view-toggle-btn" class="top-circle-btn" onclick="toggleMenuViewMode()" title="Переключить вид"></button>
-                    <button class="top-circle-btn" onclick="openProfile()" title="Профиль">👤</button>
-                </div>
-            </div>
+<noscript><div class="empty-hint">Для работы меню нужен JavaScript. Откройте меню через Telegram.</div></noscript>
+<div id="fatal"><h2>☕️ Calido Coffee</h2><p id="fatal-text">Загружаем меню… Если экран не исчезает, закройте меню и откройте его заново через Telegram.</p><button id="fatal-retry" class="action-small-btn">Повторить</button></div>
+<div id="global-snow-layer" class="snow-layer" aria-hidden="true"></div>
+<div id="menu">
+  <div id="fixed-top-header" class="fixed-top-header">
+    <div class="top-bar"><h2 id="greeting">Привет! 👋</h2><div class="top-actions"><button id="view-toggle-btn" class="top-circle-btn" title="Переключить вид" type="button"></button><button id="profile-btn" class="top-circle-btn" title="Профиль" type="button">👤</button></div></div>
+    <div id="categories-wrap" class="categories-wrap"><div id="categories-bar" class="categories">
+      <button class="cat-btn active" data-category="seasonal">🍁 Сезонное меню</button><button class="cat-btn" data-category="milk">С молоком</button><button class="cat-btn" data-category="black">Черный</button><button class="cat-btn" data-category="not-coffee">Не кофе</button><button class="cat-btn" data-category="hearty-bf">Сытные завтраки</button><button class="cat-btn" data-category="sweet-bf">Сладкие завтраки</button><button class="cat-btn" data-category="pasta">Паста</button><button class="cat-btn" data-category="salads">Салаты</button>
+    </div></div>
+  </div>
+  <div class="menu-scroll-content"><div id="schedule-info" class="schedule-banner"></div><div id="app-notice" class="schedule-banner closed-alert" hidden></div><div id="menu-live-order" style="display:none"></div><div id="items-container" class="items-grid"></div></div>
+</div>
+<div id="profile"><button id="profile-back" class="back-btn">← Назад в меню</button><h2 id="profile-user-title" style="margin-top:0">Личный кабинет</h2><div class="profile-section-title">📡 Активный заказ</div><div id="profile-active-order"></div><div class="profile-menu-list"><button id="favs-btn" class="profile-nav-btn"><span class="profile-nav-left">❤️ Избранное</span><span class="profile-nav-right"><span id="favs-count-badge">0</span> ›</span></button><button id="history-btn" class="profile-nav-btn"><span class="profile-nav-left">🕒 Мои заказы</span><span class="profile-nav-right"><span id="hist-count-badge">0</span> ›</span></button></div><button id="tips-btn" class="profile-tips-btn">💸 Оставить чаевые</button><div class="reviews-row"><button id="yandex-btn" class="review-btn">⭐️ Яндекс Карты</button><button id="twogis-btn" class="review-btn">⭐️ 2ГИС</button></div></div>
+<div id="profile-favs"><button id="favs-back" class="back-btn">← Назад в кабинет</button><h2 style="margin-top:0">❤️ Избранное</h2><div id="profile-favorites-list"></div></div>
+<div id="profile-history"><button id="history-back" class="back-btn">← Назад в кабинет</button><h2 style="margin-top:0">🕒 Мои заказы</h2><div id="profile-history-list"></div></div>
+<div id="product-modal" class="modal-overlay"><div class="modal-card"><div id="modal-snow-layer" class="modal-snow-layer" aria-hidden="true"></div><button id="modal-close" class="modal-close">✕</button><div id="modal-body"></div></div></div>
+<div id="checkout"><button id="checkout-back" class="back-btn">← Назад в меню</button><h2>Оформление заказа</h2><div class="checkout-block"><strong>Способ получения:</strong><br>Самовывоз<br><small style="color:#777">Саратов, ул. Рабочая, 49</small></div><div class="checkout-block"><strong>К какому времени приготовить?</strong><span id="prep-estimate-text" class="prep-time-hint"></span><select id="ready-time-select" aria-label="Время готовности"></select></div><div class="checkout-block"><strong>Способ оплаты:</strong><select id="payment-method"><option value="Картой онлайн">Картой онлайн</option></select></div><h3>Ваш заказ:</h3><div id="cart-list"></div><div id="debug-status" role="status"></div></div>
+<button id="fallback-main" class="add-modal-btn" hidden></button>
+<script>
+(() => {
+'use strict';
+// === КОНФИГУРАЦИЯ FRONTEND. Каталог, цены, лимиты и график поступают только с bot.py ===
+const BACKEND_URL='https://calido-menu-production.up.railway.app';
+const TIPS_URL='https://netmonet.co/qr/895097/groups/0?o=2';
+const YANDEX_REVIEWS_URL='https://ya.cc/t/zAMmU0zv6DnLfT';
+const TWOGIS_REVIEWS_URL='https://2gis.ru/saratov/firm/70000001096521686/tab/reviews?immersive=on';
+const CACHE_KEY='calido_menu_v2';
+const CART_TTL=7*86400000;
+const MAX_MENU_BYTES=1024*1024;
+const MAX_LOCAL_BYTES=256*1024;
+const LIST_ICON_SVG='<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="3" y1="5" x2="17" y2="5"/><line x1="3" y1="10" x2="17" y2="10"/><line x1="3" y1="15" x2="17" y2="15"/></svg>';
+const GRID_ICON_SVG='<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.2"/></svg>';
+const SNOWFLAKE_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="12" y1="2" x2="12" y2="22"/><line x1="3.34" y1="7" x2="20.66" y2="17"/><line x1="3.34" y1="17" x2="20.66" y2="7"/><polyline points="9.5,4.5 12,7 14.5,4.5"/><polyline points="9.5,19.5 12,17 14.5,19.5"/><polyline points="4.3,9.7 7.6,9.5 6.8,6.3"/><polyline points="19.7,14.3 16.4,14.5 17.2,17.7"/><polyline points="6.8,17.7 7.6,14.5 4.3,14.3"/><polyline points="17.2,6.3 16.4,9.5 19.7,9.7"/></svg>';
+const $=id=>document.getElementById(id);
+const tg=window.Telegram && window.Telegram.WebApp;
+let sessionToken='',user=null,authExpired=false,authPromise=null,storageLoaded=false;
+let catalog=null,catalogVersion='',products=new Map(),catalogFresh=false,ordersEnabled=false,menuPromise=null,stopPromise=null;
+let serverClock=null,stopList=new Set(),stopFresh=false,stopUpdated=0;
+let cart=new Map(),userFavorites=[],userHistory=[],favoritesRevision=0,historyRevision=0,cloudQueue=Promise.resolve();
+let attempt=null,attemptState=null,processingOrder=null,activeOrder=null,activeStatusFresh=false;
+let currentView='menu',currentCategory='seasonal',menuViewMode='grid',modalState=null,requestedSlot='asap';
+let isSubmitting=false,invoiceOpen=false,invoiceWatchdog=null,invoiceOperation=null,closeAfterPayment=false;
+let statusTimer=null,stopTimer=null,menuTimer=null,statusPromise=null,pollErrors=0;
+let critical=false;
+const bytes=s=>new Blob([s]).size;
+const int=(x,min,max)=>Number.isInteger(x)&&x>=min&&x<=max;
+const plain=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+const str=(x,max=512)=>typeof x==='string'&&x.length<=max;
+const safeId=x=>typeof x==='string'&&/^[a-z0-9_-]{1,60}$/i.test(x);
+const safeOp=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{20,80}$/.test(x);
+const safeText=x=>String(x??'');
+function el(tag,cls='',text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=safeText(text);return n;}
+function add(parent,...children){parent.append(...children);return parent;}
+function btn(cls,text,fn){const n=el('button',cls,text);n.type='button';n.addEventListener('click',fn);return n;}
+function clear(n){n.replaceChildren();return n;}
+function alertUser(message,callback){const s=String(message).slice(0,240);try{if(tg&&typeof tg.showAlert==='function'){tg.showAlert(s,callback);return;}}catch(_){}window.alert(s);if(callback)callback();}
+function tgCall(fn){try{return fn();}catch(_){return undefined;}}
+function notice(message){const n=$('app-notice');n.textContent=message||'';n.hidden=!message;}
+function debug(message){$('debug-status').textContent=message||'';}
+function showFatal(message){critical=true;$('fatal-text').textContent=message;$('fatal').hidden=false;tgCall(()=>tg.MainButton.hide());$('fallback-main').hidden=true;stopTimers();}
+function showRecovered(){critical=false;$('fatal').hidden=true;}
+// All untrusted strings go through textContent. The only innerHTML uses are fixed SVG constants above.
+function imageFor(p,cls=''){const n=el('img',cls);n.alt=p.title||'';n.loading=cls==='modal-img'?'eager':'lazy';let fallback='';try{const u=new URL(p.img);if(u.protocol==='https:'&&u.hostname==='images.unsplash.com')fallback=u.href;}catch(_){}n.addEventListener('error',()=>{if(fallback&&n.src!==fallback)n.src=fallback;else n.removeAttribute('src');},{once:true});n.src='images/'+encodeURIComponent(p.id||p.prodId)+'.jpg';return n;}
+function readLocal(key,max=MAX_LOCAL_BYTES){try{const s=localStorage.getItem(key);if(!s||bytes(s)>max)return null;return JSON.parse(s);}catch(_){return null;}}
+function writeLocal(key,value,max=MAX_LOCAL_BYTES){try{const s=JSON.stringify(value);if(bytes(s)<=max)localStorage.setItem(key,s);}catch(_){} }
+function removeLocal(key){try{localStorage.removeItem(key);}catch(_){} }
+function userKey(k){return user?'calido_'+String(user.id)+'_'+k:null;}
+function saveLocal(k,value){const key=userKey(k);if(key)writeLocal(key,value);}
+function getLocal(k){const key=userKey(k);return key?readLocal(key):null;}
+function randomId(){const a=new Uint8Array(24);crypto.getRandomValues(a);return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');}
+function clone(x){return JSON.parse(JSON.stringify(x));}
+function fixedConfig(c){return JSON.stringify([c.prodId,c.varIdx,c.milk,c.syrup,c.bumbleSyrup,c.temp,c.cinnamon,c.sugar,c.eggType,c.addons]);}
+function cartSignature(items){return JSON.stringify(items.map(i=>[fixedConfig(i.config),i.count]).sort((a,b)=>a[0].localeCompare(b[0])));}
+function itemSnapshot(){return [...cart.values()].map(i=>({count:i.count,config:clone(i.config)}));}
 
-            <div id="categories-wrap" class="categories-wrap">
-                <div id="categories-bar" class="categories">
-                    <button class="cat-btn active" onclick="filter('seasonal', event)">🍁 Сезонное меню</button>
-                    <button class="cat-btn" onclick="filter('milk', event)">С молоком</button>
-                    <button class="cat-btn" onclick="filter('black', event)">Черный</button>
-                    <button class="cat-btn" onclick="filter('not-coffee', event)">Не кофе</button>
-                    <button class="cat-btn" onclick="filter('hearty-bf', event)">Сытные завтраки</button>
-                    <button class="cat-btn" onclick="filter('sweet-bf', event)">Сладкие завтраки</button>
-                    <button class="cat-btn" onclick="filter('pasta', event)">Паста</button>
-                    <button class="cat-btn" onclick="filter('salads', event)">Салаты</button>
-                </div>
-            </div>
-        </div>
+// === TELEGRAM SDK / СЕТЬ / СЕРВЕРНОЕ ВРЕМЯ ===
+class ApiError extends Error{constructor(message,status=0,code='network'){super(message);this.status=status;this.code=code;}}
+function setClock(value){if(typeof value==='number'&&Number.isFinite(value)&&value>1600000000&&value<4102444800)serverClock={ms:value*1000,at:performance.now()};}
+function serverMs(){return serverClock?serverClock.ms+(performance.now()-serverClock.at):Date.now();}
+function getSaratovTime(epoch=serverMs()){const d=new Date(epoch+4*3600000);return {dateObj:d,day:d.getUTCDay(),hours:d.getUTCHours(),minutes:d.getUTCMinutes(),totalMinutes:d.getUTCHours()*60+d.getUTCMinutes()};}
+function formatMinToHHMM(n){return String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');}
+function formatDate(ts){const t=getSaratovTime(ts*1000),d=t.dateObj;return String(d.getUTCDate()).padStart(2,'0')+'.'+String(d.getUTCMonth()+1).padStart(2,'0')+' в '+formatMinToHHMM(t.totalMinutes);}
+function markExpired(){if(authExpired)return;authExpired=true;sessionToken='';notice('Сессия истекла. Закройте меню и откройте его заново через Telegram. Корзина сохранена.');debug('Сессия истекла. Откройте меню заново.');updateMainButton();}
+async function api(path,{method='GET',body,auth=false,init=false,timeout=5000}={}){
+    const headers={};if(body!==undefined)headers['Content-Type']='application/json';
+    if(auth){if(!sessionToken||authExpired)throw new ApiError('Откройте меню заново через Telegram.',401,'auth');headers['X-Calido-Session']=sessionToken;}
+    if(init)headers['X-Telegram-Init-Data']=tg&&typeof tg.initData==='string'?tg.initData:'';
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    let timer;const options={method,headers,cache:'no-store',credentials:'omit',redirect:'error'};if(body!==undefined)options.body=JSON.stringify(body);if(controller)options.signal=controller.signal;
+    try{
+        const work=(async()=>{const r=await fetch(BACKEND_URL+path,options);let d;try{d=await r.json();}catch(_){throw new ApiError('Сервер вернул некорректный ответ.',r.status,'bad_response');}if(!plain(d))throw new ApiError('Некорректный ответ сервера.',r.status,'bad_response');setClock(d.server_time);if(r.status===401&&auth)markExpired();if(!r.ok||d.ok!==true)throw new ApiError(str(d.error,300)?d.error:'Сервер временно недоступен.',r.status,d.code||'server');return d;})();
+        const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{if(controller)controller.abort();reject(new ApiError('Сервер не ответил вовремя. Корзина сохранена.',0,'timeout'));},timeout);});
+        return await Promise.race([work,deadline]);
+    }catch(e){if(e instanceof ApiError)throw e;throw new ApiError('Нет связи с сервером. Корзина сохранена.',0,'network');}
+    finally{clearTimeout(timer);}
+}
+async function authorize(){
+    if(sessionToken&&!authExpired)return true;if(authExpired)return false;if(authPromise)return authPromise;
+    if(!tg||!tg.initData){notice('Откройте меню через Telegram, чтобы оформить заказ.');return false;}
+    authPromise=(async()=>{try{const d=await api('/session',{method:'POST',init:true,timeout:10000});if(!str(d.token,100)||!safeOp(d.token)||!plain(d.user)||!int(d.user.id,1,Number.MAX_SAFE_INTEGER))throw new ApiError('Некорректная сессия.');sessionToken=d.token;user=d.user;authExpired=false;$('greeting').textContent='Привет, '+(user.first_name||'Гость')+'! 👋';$('profile-user-title').textContent='Кабинет • '+(user.first_name||'Гость');if(!storageLoaded&&catalog)loadStorageData();return true;}catch(e){if(e.status===401){markExpired();}else notice('Не удалось авторизоваться. Откройте меню через Telegram или повторите после восстановления связи.');return false;}finally{authPromise=null;updateMainButton();}})();return authPromise;
+}
 
-        <div class="menu-scroll-content">
-            <div id="schedule-info" class="schedule-banner"></div>
-            
-            <!-- Плашка живого статуса заказа прямо на главной -->
-            <div id="menu-live-order" style="display: none;" onclick="openProfile()"></div>
+// === КАТАЛОГ И МОДИФИКАТОРЫ. Проверка структуры до использования ===
+function validateCatalog(c){
+    if(!plain(c)||!Array.isArray(c.products)||c.products.length<1||c.products.length>500||!plain(c.limits)||!plain(c.schedule)||!plain(c.prep))return false;
+    for(const k of ['positions','per_item','drinks','food','total','sum'])if(!int(c.limits[k],1,k==='sum'?1000000:1000))return false;
+    for(const k of ['weekday','weekend']){const r=c.schedule[k];if(!plain(r)||!['drinks_open','drinks_close','kitchen_open','kitchen_close'].every(x=>int(r[x],0,1439))||r.drinks_open>=r.drinks_close||r.kitchen_open>=r.kitchen_close)return false;}
+    for(const k of ['fast','regular','food']){if(!Array.isArray(c.prep[k])||!c.prep[k].length||c.prep[k].length>30||!c.prep[k].every(x=>Array.isArray(x)&&x.length===2&&int(x[0],1,1000)&&int(x[1],1,600)))return false;}
+    for(const k of ['milk_list','syrups','egg_choices','bumble_syrups','bumble_temps'])if(!Array.isArray(c[k])||!c[k].length||c[k].length>100||!c[k].every(x=>str(x,100)))return false;
+    if(!c.milk_list.includes('Обычное')||!c.syrups.includes('Без сиропа')||!c.egg_choices.includes('Глазунья')||!c.bumble_syrups.includes('С сиропом')||!c.bumble_temps.includes('Со льдом'))return false;
+    if(!int(c.syrup_price,0,10000)||!int(c.porridge_milk_price,0,10000)||!plain(c.alt_milk_prices)||!Object.values(c.alt_milk_prices).every(v=>int(v,0,10000)))return false;
+    const seen=new Set(),cats=new Set(['seasonal','milk','black','not-coffee','hearty-bf','sweet-bf','pasta','salads']);
+    for(const p of c.products){if(!plain(p)||!safeId(p.id)||seen.has(p.id)||!cats.has(p.category)||!str(p.title,150)||!str(p.desc,1000)||!str(p.comp,2000)||!str(p.kbju,1000)||!str(p.img,1000)||!Array.isArray(p.variants)||!p.variants.length||p.variants.length>20||!p.variants.every(v=>plain(v)&&str(v.size,40)&&int(v.price,1,100000))||!Array.isArray(p.addons)||p.addons.length>30||!p.addons.every(a=>plain(a)&&str(a.name,100)&&int(a.price,0,10000))||!['is_drink','fast','milk','porridge','syrup','bumble','cinnamon','egg'].every(k=>typeof p[k]==='boolean'))return false;seen.add(p.id);}
+    return true;
+}
+function applyCatalog(c,version){if(!validateCatalog(c)||!str(version,64)||!/^[a-f0-9]{64}$/.test(version))throw new ApiError('Не удалось проверить каталог.');catalog=c;catalogVersion=version;products=new Map(c.products.map(p=>[p.id,p]));}
+function loadCachedMenu(){const cached=readLocal(CACHE_KEY,MAX_MENU_BYTES);try{if(cached&&plain(cached)){applyCatalog(cached.catalog,cached.version);return true;}}catch(_){}return false;}
+async function loadMenu(){if(menuPromise)return menuPromise;menuPromise=(async()=>{try{const d=await api('/menu',{timeout:10000});const oldVersion=catalogVersion;applyCatalog(d.catalog,d.catalog_version);ordersEnabled=d.orders_enabled===true;catalogFresh=true;writeLocal(CACHE_KEY,{catalog,version:catalogVersion},MAX_MENU_BYTES);if(user&&!storageLoaded)loadStorageData();if(oldVersion&&oldVersion!==catalogVersion){closeModal();rebuildCart(true);notice('Меню обновлено. Проверьте стоимость и состав корзины.');}else if(!authExpired&&stopFresh)notice(ordersEnabled?'':'Приём новых заказов временно приостановлен.');renderCurrent();return true;}catch(e){catalogFresh=false;if(!catalog)loadCachedMenu();notice('Не удалось обновить меню. Доступен просмотр сохранённого каталога. Оплата временно недоступна.');renderCurrent();return false;}finally{menuPromise=null;updateMainButton();}})();return menuPromise;}
+function configDefault(p){return {prodId:p.id,varIdx:0,milk:'Обычное',syrup:'Без сиропа',bumbleSyrup:'С сиропом',temp:'Со льдом',cinnamon:false,sugar:0,eggType:p.egg?'Глазунья':'',addons:[]};}
+function altMilkPrice(p,size){return p.porridge?catalog.porridge_milk_price:(catalog.alt_milk_prices[size]||0);}
+function buildItemFromConfig(raw){
+    if(!catalog||!plain(raw)||!safeId(raw.prodId))return null;const p=products.get(raw.prodId);if(!p)return null;
+    const cfg=configDefault(p),idx=raw.varIdx===undefined?0:raw.varIdx;if(!int(idx,0,p.variants.length-1))return null;cfg.varIdx=idx;
+    const v=p.variants[idx];let price=v.price,mods=v.size?[v.size]:[];
+    const assign=(key,allowed,enabled)=>{const a=raw[key];if(a===undefined||a===null||a==='')return true;if(!enabled)return a===cfg[key];if(typeof a!=='string'||!allowed.includes(a))return false;cfg[key]=a;return true;};
+    if(!assign('milk',catalog.milk_list,p.milk)||!assign('syrup',catalog.syrups,p.syrup)||!assign('bumbleSyrup',catalog.bumble_syrups,p.bumble)||!assign('temp',catalog.bumble_temps,p.bumble)||!assign('eggType',catalog.egg_choices,p.egg))return null;
+    if(raw.cinnamon!==undefined&&typeof raw.cinnamon!=='boolean')return null;cfg.cinnamon=raw.cinnamon===true;if(cfg.cinnamon&&!p.cinnamon)return null;
+    const sugar=raw.sugar===undefined?0:raw.sugar;if(!int(sugar,0,3)||sugar&&!p.is_drink)return null;cfg.sugar=sugar;
+    const rawAdd=raw.addons===undefined?[]:raw.addons;if(!Array.isArray(rawAdd)||rawAdd.length>p.addons.length||new Set(rawAdd).size!==rawAdd.length||rawAdd.some(x=>!p.addons.some(a=>a.name===x)))return null;cfg.addons=p.addons.filter(a=>rawAdd.includes(a.name)).map(a=>a.name);
+    if(cfg.milk!=='Обычное'){price+=altMilkPrice(p,v.size);mods.push('молоко: '+cfg.milk.toLowerCase());}if(cfg.syrup!=='Без сиропа'){price+=catalog.syrup_price;mods.push('сироп: '+cfg.syrup.toLowerCase());}
+    if(p.bumble)mods.push(cfg.bumbleSyrup.toLowerCase(),cfg.temp.toLowerCase());if(cfg.cinnamon)mods.push('+корица');if(cfg.sugar)mods.push('сахар: '+cfg.sugar);if(p.egg)mods.push(cfg.eggType.toLowerCase());
+    for(const a of p.addons)if(cfg.addons.includes(a.name)){price+=a.price;mods.push('+'+a.name.toLowerCase());}
+    return {prodId:p.id,title:p.title+(mods.length?' ('+mods.join(', ')+')':''),price,isDrink:p.is_drink,img:p.img,config:cfg};
+}
+function cartTotals(map=cart){let total=0,count=0,drinks=0,food=0;for(const i of map.values()){total+=i.price*i.count;count+=i.count;if(i.isDrink)drinks+=i.count;else food+=i.count;}return {total,count,drinks,food};}
+function validCart(map){if(!catalog)return false;const l=catalog.limits,t=cartTotals(map);return map.size<=l.positions&&[...map.values()].every(i=>int(i.count,1,l.per_item))&&t.total<=l.sum&&t.count<=l.total&&t.drinks<=l.drinks&&t.food<=l.food;}
+function saveCart(){saveLocal('cart',{savedAt:Date.now(),items:itemSnapshot()});}
+function addBuilt(built,n=1,save=true,quiet=false){if(!built||!int(n,1,catalog.limits.per_item))return false;const key=fixedConfig(built.config),next=new Map(cart);next.set(key,{...built,count:(next.get(key)?.count||0)+n});if(!validCart(next)){if(!quiet)alertUser('Слишком большой заказ. Для крупного заказа обратитесь к сотрудникам кофейни. Корзина сохранена.');return false;}cart=next;if(save)saveCart();return true;}
+function rebuildCart(showNotice=false){const snapshot=itemSnapshot(),old=cartTotals();cart=new Map();let changed=false;for(const i of snapshot){const b=buildItemFromConfig(i.config);if(!b||!addBuilt(b,i.count,false,true))changed=true;}saveCart();if(showNotice&&(changed||old.total!==cartTotals().total))alertUser('Меню изменилось. Стоимость и доступные позиции корзины обновлены. Проверьте заказ.');}
 
-            <div id="items-container" class="items-grid"></div>
-        </div>
-    </div>
+// === ХРАНИЛИЩЕ. Изолированные ключи; история остаётся на клиенте по этапу 15 ===
+function validSavedConfig(c){return plain(c)&&safeId(c.prodId)&&int(c.varIdx??0,0,100)&&['milk','syrup','bumbleSyrup','temp','eggType'].every(k=>c[k]===undefined||str(c[k],100))&&(c.cinnamon===undefined||typeof c.cinnamon==='boolean')&&int(c.sugar??0,0,3)&&(c.addons===undefined||Array.isArray(c.addons)&&c.addons.length<=30&&c.addons.every(a=>str(a,100)));}
+function readFavorites(value){const arr=Array.isArray(value)?value:plain(value)&&Array.isArray(value.items)?value.items:[];const out=[],seen=new Set();for(const f of arr.slice(0,20)){if(!plain(f)||!validSavedConfig(f.config))continue;const b=buildItemFromConfig(f.config);if(!b)continue;const k=fixedConfig(b.config);if(!seen.has(k)){seen.add(k);out.push({config:b.config});}}return out;}
+function readHistory(value){const arr=Array.isArray(value)?value:plain(value)&&Array.isArray(value.items)?value.items:[];const out=[];for(const h of arr.slice(0,30)){if(!plain(h)||!str(h.date,80)||!int(h.total,0,20000000)||!Array.isArray(h.items)||h.items.length>30)continue;const items=[];for(const i of h.items){if(plain(i)&&validSavedConfig(i.config)&&int(i.count,1,50))items.push({config:clone(i.config),count:i.count,title:str(i.title,500)?i.title:undefined});}if(items.length){const key=str(h.order_key,100)?h.order_key:'';out.push({date:h.date,total:h.total,items,order_key:key,order_no:int(h.order_no,1,Number.MAX_SAFE_INTEGER)?h.order_no:null});}}return out.slice(0,15);}
+function histKey(h){return h.order_key||JSON.stringify([h.date,h.total,h.items.map(i=>[i.config,i.count])]);}
+function mergeHistory(a,b){const seen=new Set(),out=[];for(const h of [...a,...b]){const k=histKey(h);if(!seen.has(k)){seen.add(k);out.push(h);}}return out.slice(0,15);}
+function revision(x){return plain(x)&&int(x.updatedAt,0,Number.MAX_SAFE_INTEGER)?x.updatedAt:0;}
+function cloudCompact(key,arr,rev){let trimmed=arr.slice(0,key==='calido_hist'?7:20);let s=JSON.stringify({v:2,updatedAt:rev,items:trimmed});while(bytes(s)>3900&&trimmed.length){trimmed.pop();s=JSON.stringify({v:2,updatedAt:rev,items:trimmed});}return s;}
+function cloudWrite(key,arr,rev){if(!user||!tg||!tg.CloudStorage||typeof tg.CloudStorage.setItem!=='function')return;const payload=cloudCompact(key,arr,rev);cloudQueue=cloudQueue.catch(()=>{}).then(()=>new Promise(resolve=>{let done=false;const finish=()=>{if(!done){done=true;clearTimeout(timer);resolve();}};const timer=setTimeout(finish,3000);try{tg.CloudStorage.setItem(key,payload,finish);}catch(_){finish();}}));}
+function saveFavorites(push=true){userFavorites=userFavorites.slice(0,20);if(push)favoritesRevision=Math.max(Date.now(),favoritesRevision+1);saveLocal('favs',{v:2,updatedAt:favoritesRevision,items:userFavorites});if(push)cloudWrite('calido_favs',userFavorites,favoritesRevision);}
+function saveHistory(push=true){userHistory=userHistory.slice(0,15);if(push)historyRevision=Math.max(Date.now(),historyRevision+1);saveLocal('hist',{v:2,updatedAt:historyRevision,items:userHistory});if(push)cloudWrite('calido_hist',userHistory,historyRevision);}
+function saveAttempt(){if(attempt)saveLocal('attempt',attempt);else{const k=userKey('attempt');if(k)removeLocal(k);}}
+function validAttempt(a){return plain(a)&&safeOp(a.operation_id)&&plain(a.request)&&a.request.operation_id===a.operation_id&&Array.isArray(a.request.items)&&a.request.items.length>0&&a.request.items.length<=30&&a.request.items.every(i=>plain(i)&&validSavedConfig(i.config)&&int(i.count,1,50))&&str(a.request.catalog_version,64)&&int(a.request.expected_total,1,1000000)&&str(a.request.target_hhmm,5)&&['fixed','asap'].includes(a.request.target_mode)&&str(a.signature,50000);}
+function loadStorageData(){if(storageLoaded||!user||!catalog)return;storageLoaded=true;
+    // Old shared local keys must not be assigned to an unverified owner. Account-specific CloudStorage remains recoverable.
+    for(const key of ['calido_cart','calido_favs','calido_hist','calido_view_mode'])removeLocal(key);
+    const v=getLocal('view_mode');if(v==='grid'||v==='list')menuViewMode=v;
+    const f=getLocal('favs'),h=getLocal('hist');userFavorites=readFavorites(f);favoritesRevision=revision(f);userHistory=readHistory(h);historyRevision=revision(h);
+    const c=getLocal('cart');if(plain(c)&&int(c.savedAt,0,Number.MAX_SAFE_INTEGER)&&Date.now()-c.savedAt<=CART_TTL&&Date.now()-c.savedAt>=-60000&&Array.isArray(c.items)){for(const i of c.items.slice(0,30)){if(plain(i)&&int(i.count,1,catalog.limits.per_item))addBuilt(buildItemFromConfig(i.config),i.count,false,true);}}
+    const a=getLocal('attempt');if(validAttempt(a))attempt=a;saveCart();syncViewToggle();
+    if(tg&&tg.CloudStorage&&typeof tg.CloudStorage.getItems==='function'){
+        const localFavRevision=favoritesRevision,localHistRevision=historyRevision;
+        try{tg.CloudStorage.getItems(['calido_favs','calido_hist'],(err,values)=>{if(err||!values||!user)return;try{const raw=values.calido_favs;if(typeof raw==='string'&&bytes(raw)<=4096){const cloud=JSON.parse(raw),cr=revision(cloud);if(favoritesRevision===localFavRevision&&(cr>favoritesRevision||(!favoritesRevision&&!userFavorites.length))){userFavorites=readFavorites(cloud);favoritesRevision=cr;saveFavorites(false);}else if(favoritesRevision>cr)cloudWrite('calido_favs',userFavorites,favoritesRevision);}}catch(_){}
+            try{const raw=values.calido_hist;if(typeof raw==='string'&&bytes(raw)<=4096){const cloud=JSON.parse(raw),cr=revision(cloud);const before=JSON.stringify(userHistory);userHistory=mergeHistory(userHistory,readHistory(cloud));historyRevision=Math.max(historyRevision,cr,localHistRevision);if(JSON.stringify(userHistory)!==before)saveHistory(true);else saveHistory(false);}}catch(_){}renderCurrent();});}catch(_){}
+    }renderCurrent();
+}
+function recordPaidOrder(order){if(!attempt||!order||!order.payment_confirmed)return false;const a=attempt,orderKey=order.order_key;if(!userHistory.some(h=>h.order_key===orderKey)){userHistory.unshift({order_key:orderKey,order_no:order.order_no||null,date:formatDate(order.paid_at||serverMs()/1000),total:order.total_sum,items:a.request.items.map(i=>({config:clone(i.config),count:i.count,title:buildItemFromConfig(i.config)?.title}))});saveHistory();}
+    // Never clear a changed basket, or a basket belonging to a later independent order.
+    if(cartSignature(itemSnapshot())===a.signature){cart.clear();saveCart();}attempt=null;attemptState=null;saveAttempt();processingOrder=null;activeOrder=order;activeStatusFresh=true;renderCurrent();updateMainButton();if(closeAfterPayment){closeAfterPayment=false;tgCall(()=>tg.close());}return true;}
 
-    <!-- Экран Личного кабинета -->
-    <div id="profile">
-        <button class="back-btn" onclick="backToMenu()">← Назад в меню</button>
-        <h2 id="profile-user-title" style="margin-top: 0;">Личный кабинет</h2>
+// === РАСПИСАНИЕ, ВРЕМЯ И ЛИМИТЫ ===
+function getScheduleRules(){if(!catalog)return null;const t=getSaratovTime(),r=catalog.schedule[t.day===0||t.day===6?'weekend':'weekday'];return {...r,nowMin:t.totalMinutes,isCafeClosed:t.totalMinutes>=r.drinks_close,isKitchenClosed:t.totalMinutes>=r.kitchen_close};}
+function calculatePrep(){if(!catalog)return {minutes:0,label:'',hasFood:false};let fast=0,reg=0,food=0;for(const i of cart.values()){if(!i.isDrink)food+=i.count;else if(products.get(i.prodId)?.fast)fast+=i.count;else reg+=i.count;}const duration=(type,n)=>n?((catalog.prep[type].find(x=>n<=x[0])||catalog.prep[type][catalog.prep[type].length-1])[1]):0;const m=Math.max(5,duration('fast',fast),duration('regular',reg),duration('food',food));let label=m+' мин';if(m===5)label='3–5 мин';else if(m===12&&reg>=2&&food===0)label='10–12 мин';else if(m===17)label='12–17 мин';else if(m===20&&reg>=4&&food===0)label='15–20 мин';return {minutes:m,label,hasFood:food>0};}
+function updateScheduleBanner(){const n=clear($('schedule-info')),r=getScheduleRules();n.className='schedule-banner';if(!r){n.textContent='Загружаем расписание…';return;}const d=formatMinToHHMM(r.drinks_open),dc=formatMinToHHMM(r.drinks_close),k=formatMinToHHMM(r.kitchen_open),kc=formatMinToHHMM(r.kitchen_close);if(r.isCafeClosed){n.classList.add('closed-alert');add(n,document.createTextNode('🌙 '),el('strong','','Кофейня закрыта до '+d));}else if(r.isKitchenClosed)add(n,document.createTextNode('☕️ Напитки до '+dc+'  |  🍳 '),el('strong','','Кухня работает до '+kc),document.createTextNode(' (сегодня прием заказов по кухне завершен)'));else add(n,document.createTextNode('☕️ Напитки: '+d+'–'+dc+'  |  🍳 '),el('strong','','Кухня работает с '+k+' до '+kc));}
+function buildTimeSlots(){const s=$('ready-time-select'),hint=$('prep-estimate-text'),prev=requestedSlot,r=getScheduleRules(),p=calculatePrep();clear(s);function unavailable(text,label){hint.textContent=text;const o=el('option','',label);o.value='';s.append(o);return false;}if(!r||!cart.size)return unavailable('Добавьте товары в корзину.','Нет доступного времени');if(r.isCafeClosed)return unavailable('Кофейня уже закрыта (работаем до '+formatMinToHHMM(r.drinks_close)+').','Прием заказов завершен');if(p.hasFood&&r.isKitchenClosed)return unavailable('Кухня работает до '+formatMinToHHMM(r.kitchen_close)+'. Удалите блюда кухни из корзины.','Кухня уже закрыта');const open=p.hasFood?Math.max(r.drinks_open,r.kitchen_open):r.drinks_open,close=p.hasFood?r.kitchen_close:r.drinks_close,earliest=Math.max(r.nowMin,open)+p.minutes;if(earliest>close)return unavailable('До закрытия ('+formatMinToHHMM(close)+') не успеем приготовить заказ.','Не успеем до закрытия');const es=formatMinToHHMM(earliest);hint.textContent='Ориентировочное время готовности: ~'+p.label+' после оплаты';const a=el('option','',r.nowMin<open?'К открытию (к '+es+')':'Как можно скорее (~'+p.label+', к '+es+')');a.value='asap';a.dataset.hhmm=es;s.append(a);for(let t=Math.ceil((earliest+1)/15)*15;t<=close;t+=15){const x=formatMinToHHMM(t),o=el('option','',x);o.value=x;o.dataset.hhmm=x;s.append(o);}if([...s.options].some(o=>o.value===prev))s.value=prev;else if(prev!=='asap'){const invalid=el('option','','Выбранное время недоступно — выберите другое');invalid.value='';invalid.disabled=true;s.prepend(invalid);s.value='';return false;}return true;}
+async function fetchStopList(){if(stopPromise)return stopPromise;stopPromise=(async()=>{try{const d=await api('/stoplist',{timeout:5000});if(!Array.isArray(d.stoplist)||d.stoplist.length>1000||!d.stoplist.every(safeId))throw new ApiError('Некорректный стоп-лист.');const next=new Set(d.stoplist);const changed=next.size!==stopList.size||[...next].some(x=>!stopList.has(x));stopList=next;stopFresh=true;stopUpdated=performance.now();ordersEnabled=d.orders_enabled===true;if(changed){if(modalState&&stopList.has(modalState.prodId)){closeModal();alertUser('Эта позиция сейчас отсутствует.');}renderCurrent();}else{updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();}if(catalogFresh&&!authExpired)notice(ordersEnabled?'':'Приём новых заказов временно приостановлен.');return true;}catch(_){stopFresh=false;notice('Не удалось проверить наличие товаров. Оплата временно недоступна.');return false;}finally{stopPromise=null;updateMainButton();}})();return stopPromise;}
+function productBlocked(p){const r=getScheduleRules();return stopList.has(p.id)||(!p.is_drink&&r&&r.isKitchenClosed);}
+function canAdd(p){if(!user||!storageLoaded){alertUser('Откройте меню через Telegram, чтобы сохранить корзину.');return false;}if(stopList.has(p.id)){alertUser('«'+p.title+'» сейчас отсутствует.');return false;}const r=getScheduleRules();if(!p.is_drink&&r&&r.isKitchenClosed){alertUser('Кухня сегодня работала до '+formatMinToHHMM(r.kitchen_close)+'. Сейчас доступны только напитки.');return false;}return true;}
 
-        <div class="profile-section-title">📡 Активный заказ</div>
-        <div id="profile-active-order"></div>
+// === ЭКРАНЫ И КАРТОЧКИ ===
+function updateCategoriesFade(){const w=$('categories-wrap'),b=$('categories-bar');w.classList.toggle('can-scroll-left',b.scrollLeft>2);w.classList.toggle('can-scroll-right',b.scrollWidth-b.clientWidth-b.scrollLeft>2);}
+function syncHeader(){const h=$('fixed-top-header').getBoundingClientRect().height;if(h>0)document.documentElement.style.setProperty('--sticky-header-height',Math.ceil(h)+'px');updateCategoriesFade();}
+function syncViewToggle(){const b=$('view-toggle-btn');b.innerHTML=menuViewMode==='grid'?LIST_ICON_SVG:GRID_ICON_SVG;b.title=menuViewMode==='grid'?'Переключить на список':'Переключить на сетку (2 в ряд)';}
+function showScreen(id){if(id==='checkout'&&currentView!=='checkout')requestedSlot='asap';for(const x of ['menu','profile','profile-favs','profile-history','checkout'])$(x).style.display=x===id?'block':'none';currentView=id;window.scrollTo(0,0);if(id==='menu')requestAnimationFrame(syncHeader);renderCurrent();updateMainButton();}
+function renderCurrent(){if(!catalog){updateScheduleBanner();const n=clear($('items-container'));n.append(el('div','empty-hint','Загружаем меню. Если соединение недоступно, попробуйте открыть меню снова.'));return;}if(currentView==='menu'){renderItems();renderLiveOrder();}else if(currentView==='checkout'){renderCheckoutCart();buildTimeSlots();}else if(currentView==='profile')renderProfile();else if(currentView==='profile-favs')renderFavorites();else if(currentView==='profile-history')renderHistory();updateMainButton();}
+function productCount(pid){let n=0;for(const i of cart.values())if(i.prodId===pid)n+=i.count;return n;}
+function renderItems(){if(!catalog){renderCurrent();return;}updateScheduleBanner();const container=clear($('items-container')),grid=menuViewMode==='grid';container.className=grid?'items-grid':'items-list';const r=getScheduleRules();for(const p of products.values()){if(p.category!==currentCategory)continue;const stopped=stopList.has(p.id),kitchen=!p.is_drink&&r.isKitchenClosed,disabled=stopped||kitchen,n=productCount(p.id);const price=(p.variants.length>1?'от ':'')+Math.min(...p.variants.map(v=>v.price))+' ₽';const hint=p.variants[0].size?p.variants.map(v=>v.size).join(' / '):p.desc;const label=stopped?'Отсутствует':kitchen?'До '+formatMinToHHMM(r.kitchen_close):n?'Выбрано: '+n:'Выбрать';const button=el('button',(grid?'grid-open-btn':'open-btn')+(disabled?' disabled-btn':n?' in-cart':''),label);button.type='button';const card=el('div',(grid?'grid-card':'item')+(disabled?' disabled-item':''));card.addEventListener('click',()=>openProduct(p.id));if(grid){add(card,add(el('div'),imageFor(p),el('span','grid-card-title',p.title),el('span','grid-card-desc',hint)),add(el('div'),el('span','grid-card-price',price),button));}else{add(card,imageFor(p),add(el('div','item-info'),el('span','item-title',p.title),el('span','item-desc',hint),el('span','item-price',price)),button);}container.append(card);}requestAnimationFrame(syncHeader);}
+function openProduct(pid){const p=products.get(pid);if(!p)return;if(stopList.has(pid)){alertUser('«'+p.title+'» сейчас отсутствует.');return;}const r=getScheduleRules();if(!p.is_drink&&r.isKitchenClosed){alertUser('Кухня сегодня работала до '+formatMinToHHMM(r.kitchen_close)+'. Сейчас можно заказать только напитки.');return;}modalState=configDefault(p);renderModal();document.querySelector('#product-modal .modal-card').scrollTop=0;$('categories-wrap').style.visibility='hidden';document.documentElement.classList.add('modal-open');document.body.classList.add('modal-open');$('product-modal').classList.add('active');}
+function closeModal(){$('product-modal').classList.remove('active');$('categories-wrap').style.visibility='';document.documentElement.classList.remove('modal-open');document.body.classList.remove('modal-open');modalState=null;}
+function setModal(prop,value){if(!modalState)return;modalState[prop]=value;renderModal();}
+function chip(label,active,fn){return btn('chip'+(active?' active':''),label,fn);}
+function modChips(title,options){const row=el('div','chips');for(const opt of options)row.append(chip(opt.label,opt.active,opt.click));return add(el('div','mod-section'),el('span','mod-title',title),row);}
+function modalIsFavorite(built){return userFavorites.some(f=>fixedConfig(f.config)===fixedConfig(built.config));}
+function renderModal(){if(!modalState)return;const p=products.get(modalState.prodId),b=buildItemFromConfig(modalState);if(!p||!b){closeModal();return;}const body=clear($('modal-body'));add(body,imageFor(p,'modal-img'),el('h3','modal-title',p.title));if(p.is_drink&&p.desc)body.append(el('div','modal-desc',p.desc));const info=el('div','kbju-box');add(info,el('strong','','Состав: '),document.createTextNode(p.comp||'Уточняйте у бариста'),el('br'),el('strong','','Пищевая ценность: '),document.createTextNode(p.kbju||'КБЖУ уточняется'));body.append(info);
+    if(p.variants.length>1)body.append(modChips('Объем',p.variants.map((v,i)=>({label:v.size+' • '+v.price+' ₽',active:modalState.varIdx===i,click:()=>setModal('varIdx',i)}))));
+    if(p.egg)body.append(modChips('Приготовление яиц (обязательно)',catalog.egg_choices.map(x=>({label:x,active:modalState.eggType===x,click:()=>setModal('eggType',x)}))));
+    if(p.milk){const extra=altMilkPrice(p,p.variants[modalState.varIdx].size);body.append(modChips(p.porridge?'Молоко (200 мл)':'Молоко',catalog.milk_list.map(x=>({label:x==='Обычное'?x:x+' (+'+extra+' ₽)',active:modalState.milk===x,click:()=>setModal('milk',x)}))));}
+    if(p.syrup){const sel=el('select');for(const x of catalog.syrups){const o=el('option','',x==='Без сиропа'?x:x+' (+'+catalog.syrup_price+' ₽)');o.value=x;sel.append(o);}sel.value=modalState.syrup;sel.addEventListener('change',()=>setModal('syrup',sel.value));body.append(add(el('div','mod-section'),el('span','mod-title','Сироп (можно выбрать один)'),sel));}
+    if(p.bumble){body.append(modChips('Сироп',catalog.bumble_syrups.map(x=>({label:x,active:modalState.bumbleSyrup===x,click:()=>setModal('bumbleSyrup',x)}))));body.append(modChips('Температура',catalog.bumble_temps.map(x=>({label:x,active:modalState.temp===x,click:()=>setModal('temp',x)}))));}
+    if(p.cinnamon){const row=add(el('div','mod-row'),add(el('div'),el('span','mod-row-title','+ Корица'),el('span','mod-row-sub','Бесплатно')),chip(modalState.cinnamon?'Добавлено ✓':'Добавить',modalState.cinnamon,()=>setModal('cinnamon',!modalState.cinnamon)));body.append(row);}
+    if(p.is_drink){const controls=add(el('div','controls'),btn('ctrl-btn','-',()=>{if(modalState.sugar>0)setModal('sugar',modalState.sugar-1);}),el('span','item-count',modalState.sugar),btn('ctrl-btn plus','+',()=>{if(modalState.sugar<3)setModal('sugar',modalState.sugar+1);}));body.append(add(el('div','mod-row'),add(el('div'),el('span','mod-row-title','Сахар'),el('span','mod-row-sub','Бесплатно (макс. 3)')),controls));}
+    if(p.addons.length)body.append(modChips('Дополнительно (можно несколько)',p.addons.map(a=>({label:'+ '+a.name+' (+'+a.price+' ₽)',active:modalState.addons.includes(a.name),click:()=>setModal('addons',modalState.addons.includes(a.name)?modalState.addons.filter(x=>x!==a.name):[...modalState.addons,a.name])}))));
+    const actions=el('div','modal-actions-row');const f=btn('fav-toggle-btn',modalIsFavorite(b)?'❤️':'🤍',()=>{if(!user||!storageLoaded){alertUser('Откройте меню через Telegram.');return;}const k=fixedConfig(b.config),i=userFavorites.findIndex(x=>fixedConfig(x.config)===k);if(i>=0)userFavorites.splice(i,1);else userFavorites.unshift({config:b.config});saveFavorites();renderModal();});f.title='В избранное';const a=btn('add-modal-btn','Добавить в корзину • '+b.price+' ₽',()=>{if(!canAdd(p))return;if(addBuilt(b)){closeModal();renderCurrent();}});add(actions,f,a);body.append(actions);
+}
 
-        <div class="profile-menu-list">
-            <button class="profile-nav-btn" onclick="openFavoritesPage()">
-                <span class="profile-nav-left">❤️ Избранное</span>
-                <span class="profile-nav-right"><span id="favs-count-badge">0</span> ›</span>
-            </button>
-            <button class="profile-nav-btn" onclick="openHistoryPage()">
-                <span class="profile-nav-left">🕒 Мои заказы</span>
-                <span class="profile-nav-right"><span id="hist-count-badge">0</span> ›</span>
-            </button>
-        </div>
+// === ЛИЧНЫЙ КАБИНЕТ, КОРЗИНА, ИСТОРИЯ ===
+function activeCard(order,processing=false){const n=el('div','live-order-card'+(order.status==='ready'?' ready':''));let label=processing?'⏳ Банк обрабатывает платёж':order.status==='ready'?'🎉 Ваш заказ готов. Ждем вас на стойке':order.status==='scheduled'?'📅 Предзаказ принят ('+safeText(order.ready_label)+')':'⏳ Бариста готовит ваш заказ ('+safeText(order.ready_label)+')';if(order.status==='payment_review')label='⚠️ Платёж требует проверки';add(n,el('span','live-order-title',label),el('span','live-order-sub',(order.order_no?'Заказ №'+order.order_no+' • ':'')+(order.short_items||'')+(processing?' Не оплачивайте повторно.':'')));return n;}
+function renderLiveOrder(){const n=clear($('menu-live-order')),o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;n.style.display=o?'block':'none';if(o)n.append(activeCard(o,!!processingOrder));}
+function renderProfile(){const n=clear($('profile-active-order'));const o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;if(o){const c=activeCard(o,!!processingOrder);c.style.cursor='default';if(o.payment_confirmed)c.append(el('span','live-order-sub','Оплачено: '+o.total_sum+' ₽ (в '+safeText(o.paid_time)+') • Время: '+safeText(o.ready_label)));if(!activeStatusFresh)c.append(el('span','live-order-sub','Не удалось обновить статус.'));n.append(c);}else n.append(el('div','empty-hint',activeStatusFresh?'Сейчас нет активных заказов в работе':'Статус заказа пока недоступен'));$('favs-count-badge').textContent=userFavorites.length;$('hist-count-badge').textContent=userHistory.length;}
+function openProfile(){closeModal();showScreen('profile');void fetchStatus();}
+function renderFavorites(){const box=clear($('profile-favorites-list'));if(!userFavorites.length){box.append(el('div','empty-hint','Нажмите на сердечко 🤍 внутри карточки напитка или блюда, чтобы сохранить любимый вариант со всеми модификаторами.'));return;}userFavorites.forEach((f,i)=>{const b=buildItemFromConfig(f.config);if(!b)return;const p=products.get(b.prodId);const actions=el('div','profile-card-actions');const price=el('span','',b.price+' ₽');price.style.fontWeight='bold';price.style.fontSize='14px';add(actions,price,add(el('div'),btn('remove-small-btn','Удалить',()=>{userFavorites.splice(i,1);saveFavorites();renderFavorites();}),btn('action-small-btn','+ В корзину',()=>{if(canAdd(p)&&addBuilt(b)){updateMainButton();alertUser('«'+b.title+'» добавлен в корзину.');}})));box.append(add(el('div','profile-card fav-card'),imageFor(p),add(el('div','fav-card-content'),el('div','profile-card-body',b.title),actions)));});if(!box.children.length)box.append(el('div','empty-hint','Избранное пусто'));}
+function renderHistory(){const box=clear($('profile-history-list'));if(!userHistory.length){box.append(el('div','empty-hint','Здесь появится история ваших оплаченных заказов, чтобы их можно было повторить в один клик.'));return;}userHistory.forEach((h,i)=>{const body=el('div','profile-card-body');if(h.order_no)body.append(el('div','','Заказ №'+h.order_no));for(const it of h.items){const b=buildItemFromConfig(it.config);body.append(el('div','','• '+(b?.title||it.title||'Позиция '+it.config.prodId)+' × '+it.count));}const actions=el('div','profile-card-actions');actions.style.justifyContent='flex-end';actions.append(btn('action-small-btn','🔄 Повторить заказ',()=>repeatOrder(i)));box.append(add(el('div','profile-card'),add(el('div','profile-card-header'),el('span','','📅 '+h.date),el('strong','',h.total+' ₽')),body,actions));});}
+function repeatOrder(idx){const h=userHistory[idx];if(!h||!user)return;let added=0,skipped=0;for(const i of h.items){const b=buildItemFromConfig(i.config);if(!b||productBlocked(products.get(b.prodId))||!addBuilt(b,i.count,false,true)){skipped++;continue;}added+=i.count;}if(added){saveCart();showScreen('checkout');if(skipped)alertUser('Доступные позиции добавлены. Часть пропущена: стоп-лист, часы работы, изменение меню или лимиты.');}else alertUser('Позиции из этого заказа сейчас недоступны или превышают лимиты.');}
+function renderCheckoutCart(){const n=clear($('cart-list'));for(const [key,i] of cart){const info=add(el('div','cart-item-info'),el('span','cart-item-title',i.title),el('span','cart-item-price',i.price+' ₽ × '+i.count+' = '+(i.price*i.count)+' ₽'));if(stopList.has(i.prodId))info.append(el('span','cart-stop-warn','⚠️ Отсутствует — удалите из корзины'));const controls=add(el('div','controls'),btn('ctrl-btn','-',()=>changeCart(key,-1)),el('span','item-count',i.count),btn('ctrl-btn plus','+',()=>changeCart(key,1)));n.append(add(el('div','cart-item'),info,controls));}const t=el('p');t.style.fontSize='18px';t.style.marginTop='15px';t.append(el('strong','','Итого: '+cartTotals().total+' ₽'));n.append(t);}
+function changeCart(key,delta){const old=cart.get(key);if(!old)return;const n=old.count+delta,next=new Map(cart);if(n<=0)next.delete(key);else next.set(key,{...old,count:n});if(!validCart(next)){tgCall(()=>tg.HapticFeedback.notificationOccurred('warning'));alertUser('Достигнут лимит заказа.');return;}cart=next;saveCart();if(!cart.size){showScreen('menu');return;}renderCurrent();}
+function paymentBlocked(){return !user||!sessionToken||authExpired||!catalogFresh||!stopFresh||!ordersEnabled||!serverClock||performance.now()-stopUpdated>45000||!!processingOrder||!!(attemptState&&attemptState.status==='payment_review');}
+function updateMainButton(){if(critical)return;const t=cartTotals();const main=tg&&tg.MainButton;const fallback=$('fallback-main');const has=t.count>0;const pay=currentView==='checkout';let label=pay?'Оплатить • '+t.total+' ₽':'Корзина ('+t.count+') • ~'+calculatePrep().label+' • '+t.total+' ₽';const locked=isSubmitting||invoiceOpen||(pay&&(paymentBlocked()||[...cart.values()].some(i=>stopList.has(i.prodId))||!$('ready-time-select').value));if(main&&typeof main.setText==='function'){fallback.hidden=true;tgCall(()=>{if(!has){main.hide();return;}main.setText(label);if(locked)main.disable();else main.enable();main.show();});}else{fallback.textContent=label;fallback.hidden=!has;fallback.disabled=locked;}}
+function backToMenu(){closeModal();showScreen('menu');void fetchStopList();}
+function openExternal(url){try{const u=new URL(url);if(u.protocol!=='https:'||![TIPS_URL,YANDEX_REVIEWS_URL,TWOGIS_REVIEWS_URL].includes(url))return;if(tg&&typeof tg.openLink==='function')tg.openLink(url);else window.open(url,'_blank','noopener,noreferrer');}catch(_){alertUser('Не удалось открыть ссылку.');}}
 
-        <button class="profile-tips-btn" onclick="openExternalLink(TIPS_URL, 'Чаевые')">
-            💸 Оставить чаевые
-        </button>
-
-        <div class="reviews-row">
-            <button class="review-btn" onclick="openExternalLink(YANDEX_REVIEWS_URL, 'Отзывы на Яндексе')">
-                ⭐️ Яндекс Карты
-            </button>
-            <button class="review-btn" onclick="openExternalLink(TWOGIS_REVIEWS_URL, 'Отзывы на 2ГИС')">
-                ⭐️ 2ГИС
-            </button>
-        </div>
-    </div>
-
-    <!-- Подстраница Избранного -->
-    <div id="profile-favs">
-        <button class="back-btn" onclick="openProfile()">← Назад в кабинет</button>
-        <h2 style="margin-top: 0;">❤️ Избранное</h2>
-        <div id="profile-favorites-list"></div>
-    </div>
-
-    <!-- Подстраница Истории заказов -->
-    <div id="profile-history">
-        <button class="back-btn" onclick="openProfile()">← Назад в кабинет</button>
-        <h2 style="margin-top: 0;">🕒 Мои заказы</h2>
-        <div id="profile-history-list"></div>
-    </div>
-
-    <!-- Модальная карточка товара с модификаторами -->
-    <div id="product-modal" class="modal-overlay" onclick="closeModalOnBg(event)">
-        <div class="modal-card">
-            <div id="modal-snow-layer" class="modal-snow-layer" aria-hidden="true"></div>
-            <button class="modal-close" onclick="closeModal()">✕</button>
-            <div id="modal-body"></div>
-        </div>
-    </div>
-
-    <!-- Экран оформления заказа -->
-    <div id="checkout">
-        <button class="back-btn" onclick="backToMenu()">← Назад в меню</button>
-        <h2>Оформление заказа</h2>
-        
-        <div class="checkout-block">
-            <strong>Способ получения:</strong><br>
-            Самовывоз<br>
-            <small style="color: #777;">Саратов, ул. Рабочая, 49</small>
-        </div>
-
-        <div class="checkout-block">
-            <strong>К какому времени приготовить?</strong>
-            <span id="prep-estimate-text" class="prep-time-hint"></span>
-            <select id="ready-time-select"></select>
-        </div>
-
-        <div class="checkout-block">
-            <strong>Способ оплаты:</strong>
-            <select id="payment-method">
-                <option value="Картой онлайн">Картой онлайн</option>
-            </select>
-        </div>
-        
-        <h3>Ваш заказ:</h3>
-        <div id="cart-list"></div>
-        <div id="debug-status"></div>
-    </div>
-
-    <script>
-        let tg = window.Telegram.WebApp;
-        tg.ready();
-        tg.expand();
-        if (typeof tg.requestFullscreen === 'function') {
-            try { tg.requestFullscreen(); } catch (e) {}
+// === СТАТУСЫ И ОПЛАТА ===
+function normalizeOrder(o){if(!plain(o)||!str(o.order_key,100)||!str(o.status,30)||!int(o.total_sum,0,20000000))return null;if(!['pending','expired','payment_processing','payment_review','scheduled','cooking','ready'].includes(o.status))return null;return o;}
+async function refreshAttempt(){if(!attempt||!sessionToken||authExpired)return null;const id=attempt.operation_id;const d=await api('/payment_status?operation_id='+encodeURIComponent(id),{auth:true,timeout:5000});if(!attempt||attempt.operation_id!==id)return null;const o=d.order===null?null:normalizeOrder(d.order);if(d.order!==null&&!o)throw new ApiError('Некорректный статус заказа.');attemptState=o;if(o&&o.payment_confirmed){recordPaidOrder(o);return o;}if(o&&o.status==='payment_processing'){processingOrder=o;debug('⏳ Банк обрабатывает платёж. Не оплачивайте заказ повторно.');}else if(o&&o.status==='payment_review'){if(o.review_resolved===true){attempt=null;attemptState=null;saveAttempt();debug('Администратор завершил проверку платежа. Корзина сохранена. Перед новым заказом уточните результат у администратора.');alertUser('Проверка прежнего платежа завершена. Уточните результат у администратора, прежде чем оплачивать новый заказ.');}else debug('⚠️ Платёж требует проверки. Не оплачивайте заказ повторно. Обратитесь к администратору.');}else if(o&&o.status==='expired'){if(processingOrder?.order_key===o.order_key)processingOrder=null;attempt=null;attemptState=null;saveAttempt();debug('Срок действия счёта истёк. Можно оформить заказ заново.');}else if(!o){attemptState=null;/* A network timeout can occur before invoice creation commits. Keep the same operation ID for retries. */}renderCurrent();return o;}
+async function fetchStatus(){if(statusPromise)return statusPromise;if(!sessionToken||authExpired||document.hidden||critical)return;statusPromise=(async()=>{try{const d=await api('/order_status',{auth:true,timeout:5000});activeOrder=d.active_order===null?null:normalizeOrder(d.active_order);processingOrder=d.processing===null?null:normalizeOrder(d.processing);activeStatusFresh=true;pollErrors=0;if(attempt)await refreshAttempt();renderCurrent();}catch(_){activeStatusFresh=false;pollErrors=Math.min(4,pollErrors+1);renderCurrent();}finally{statusPromise=null;scheduleStatus();}})();return statusPromise;}
+function scheduleStatus(){clearTimeout(statusTimer);if(document.hidden||authExpired||critical||!sessionToken)return;const base=activeOrder||processingOrder||attempt?8000:30000;statusTimer=setTimeout(fetchStatus,Math.min(60000,base*Math.pow(2,pollErrors))+Math.random()*800);}
+function scheduleStop(){clearTimeout(stopTimer);if(document.hidden||critical)return;stopTimer=setTimeout(async()=>{await fetchStopList();scheduleStop();},(stopFresh?15000:30000)+Math.random()*1000);}
+function scheduleMenu(){clearTimeout(menuTimer);if(document.hidden||critical)return;menuTimer=setTimeout(async()=>{await loadMenu();if(!sessionToken&&!authExpired)await authorize();scheduleMenu();},(catalogFresh?120000:30000)+Math.random()*1000);}
+function stopTimers(){clearTimeout(statusTimer);clearTimeout(stopTimer);clearTimeout(menuTimer);}
+function invoiceUrlValid(value){try{const u=new URL(value);return u.protocol==='https:'&&['t.me','telegram.me'].includes(u.hostname)&&!u.username&&!u.password;}catch(_){return false;}}
+function sameAttempt(a,items,mode,target,total){return a&&a.signature===cartSignature(items)&&a.request.catalog_version===catalogVersion&&a.request.expected_total===total&&a.request.target_mode===mode&&(mode==='asap'||a.request.target_hhmm===target);}
+function finishInvoiceUI(){clearTimeout(invoiceWatchdog);invoiceWatchdog=null;invoiceOpen=false;invoiceOperation=null;isSubmitting=false;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();}
+async function invoiceResult(status,op){if(invoiceOperation&&invoiceOperation!==op)return;finishInvoiceUI();if(!attempt||attempt.operation_id!==op){if(status==='paid'&&activeOrder?.payment_confirmed)tgCall(()=>tg.close());return;}if(status==='paid'){closeAfterPayment=true;debug('Проверяем подтверждение оплаты на сервере…');}else if(status==='pending'){closeAfterPayment=false;debug('Платёж обрабатывается банком. Не оплачивайте повторно.');}else if(status==='cancelled'||status==='failed'){closeAfterPayment=false;debug('Оплата не завершена. Проверяем состояние счёта перед повторной попыткой.');}else debug('Проверяем состояние платежа.');try{const o=await refreshAttempt();if(o&&o.status==='pending'){debug(status==='paid'||status==='pending'?'Ожидаем подтверждение сервера. Не повторяйте оплату до проверки.':'Счёт доступен для повторной попытки.');}else if(o&&o.status==='payment_processing')debug('Банк обрабатывает платёж. Повторная оплата заблокирована.');}catch(_){debug('Не удалось проверить результат оплаты. Корзина сохранена. Не создавайте другой счёт, пока статус не станет известен.');}void fetchStatus();updateMainButton();}
+async function processOrderPayment(){
+    if(isSubmitting||invoiceOpen)return;debug('');
+    if(!user||!sessionToken||authExpired){alertUser('Откройте меню заново через Telegram. Корзина сохранена.');return;}
+    if(!validCart(cart)||!cart.size){alertUser('Проверьте размер заказа.');return;}
+    isSubmitting=true;tgCall(()=>{tg.MainButton.disable();tg.MainButton.showProgress();});updateMainButton();
+    try{
+        // Always resolve an earlier attempt before changing the idempotency key.
+        if(attempt){const old=await refreshAttempt();if(old&&old.payment_confirmed){debug('Предыдущий платёж подтверждён.');return;}if(old&&['payment_processing','payment_review'].includes(old.status)){debug('Предыдущий платёж ещё обрабатывается или требует проверки.');return;}}
+        if(processingOrder){debug('Предыдущий платёж ещё обрабатывается.');return;}
+        const previousVersion=catalogVersion,previousTotal=cartTotals().total;
+        const okMenu=await loadMenu(),okStop=await fetchStopList();if(!okMenu||!okStop||!ordersEnabled){debug('Оплата временно недоступна. Корзина сохранена.');return;}
+        if(previousVersion!==catalogVersion||previousTotal!==cartTotals().total){debug('Стоимость или меню изменились. Проверьте корзину и нажмите «Оплатить» ещё раз.');return;}
+        if([...cart.values()].some(i=>stopList.has(i.prodId))){debug('Удалите отсутствующие позиции из корзины.');return;}
+        if(!buildTimeSlots()){debug('Выбранное время недоступно.');return;}
+        const select=$('ready-time-select'),mode=select.value==='asap'?'asap':'fixed',target=select.selectedOptions[0]?.dataset.hhmm||'';
+        if(!target){debug('Выберите время готовности.');return;}
+        const items=itemSnapshot(),total=cartTotals().total;
+        if(!sameAttempt(attempt,items,mode,target,total)){
+            // A prior unknown creation cannot be silently replaced: it may have committed after the timeout.
+            if(attempt&&!attemptState){
+                // Re-send the exact original request with the same operation ID, without opening payment.
+                // The server locks the customer and returns the existing result or rejects the obsolete request.
+                try{
+                    const prior=await api('/create_order',{method:'POST',auth:true,body:attempt.request,timeout:20000});
+                    const priorOrder=normalizeOrder(prior.order);if(!priorOrder)throw new ApiError('Не удалось проверить предыдущую операцию.');
+                    attemptState=priorOrder;
+                    if(priorOrder.payment_confirmed){recordPaidOrder(priorOrder);return;}
+                    if(['payment_processing','payment_review'].includes(priorOrder.status)){debug('Предыдущий платёж ещё обрабатывается или требует проверки.');return;}
+                }catch(e){if(e.code!=='catalog_changed'&&e.status!==400)throw e;}
+            }
+            const op=randomId();attempt={operation_id:op,signature:cartSignature(items),createdAt:Date.now(),request:{operation_id:op,items,target_hhmm:target,target_mode:mode,catalog_version:catalogVersion,expected_total:total}};attemptState=null;saveAttempt();
         }
-
-        const BACKEND_URL = 'https://calido-menu-production.up.railway.app';
-
-        // === ССЫЛКИ ДЛЯ КАБИНЕТА ===
-        const TIPS_URL = 'https://netmonet.co/qr/895097/groups/0?o=2';
-        const YANDEX_REVIEWS_URL = 'https://ya.cc/t/zAMmU0zv6DnLfT';
-        const TWOGIS_REVIEWS_URL = 'https://2gis.ru/saratov/firm/70000001096521686/tab/reviews?immersive=on';
-
-        const LIST_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="3" y1="5" x2="17" y2="5"/><line x1="3" y1="10" x2="17" y2="10"/><line x1="3" y1="15" x2="17" y2="15"/></svg>`;
-        const GRID_ICON_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.2"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.2"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.2"/></svg>`;
-
-        // === МИНИМАЛИСТИЧНЫЕ БЕЖЕВЫЕ СНЕЖИНКИ С ГЛУБИНОЙ И ПЛАВНОЙ АНИМАЦИЕЙ ===
-        const SNOWFLAKE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="12" y1="2" x2="12" y2="22"/><line x1="3.34" y1="7" x2="20.66" y2="17"/><line x1="3.34" y1="17" x2="20.66" y2="7"/><polyline points="9.5,4.5 12,7 14.5,4.5"/><polyline points="9.5,19.5 12,17 14.5,19.5"/><polyline points="4.3,9.7 7.6,9.5 6.8,6.3"/><polyline points="19.7,14.3 16.4,14.5 17.2,17.7"/><polyline points="6.8,17.7 7.6,14.5 4.3,14.3"/><polyline points="17.2,6.3 16.4,9.5 19.7,9.7"/></svg>`;
-
-        function renderSnowflakes(containerId, items) {
-            const container = document.getElementById(containerId);
-            if (!container) return;
-            container.innerHTML = items.map((s, idx) => {
-                const depth = Math.min(1, Math.max(0.2, s.opacity / 0.44));
-                const duration = (22 - depth * 8 + (idx % 4) * 1.5).toFixed(1);
-                const delay = (-((idx * 3.7 + s.top * 0.25) % Number(duration))).toFixed(1);
-                const drift = (s.drift ?? ((idx % 2 === 0 ? 1 : -1) * (6 + Math.round(depth * 10))));
-                return `<span class="snowflake" style="top:${s.top}%; left:${s.left}%; width:${s.size}px; height:${s.size}px; --snow-opacity:${s.opacity}; --snow-rot:${s.rot}deg; --snow-drift:${drift}px; animation-duration:${duration}s; animation-delay:${delay}s;">${SNOWFLAKE_SVG}</span>`;
-            }).join('');
-        }
-
-        function initWinterSnowflakes() {
-            const globalFlakes = [
-                { top: 4, left: 10, size: 13, opacity: 0.22, rot: 12, drift: 9 },
-                { top: 8, left: 84, size: 19, opacity: 0.42, rot: 28, drift: -14 },
-                { top: 12, left: 48, size: 11, opacity: 0.16, rot: 45, drift: 6 },
-                { top: 16, left: 16, size: 18, opacity: 0.36, rot: 8, drift: 12 },
-                { top: 20, left: 76, size: 14, opacity: 0.24, rot: 33, drift: -9 },
-                { top: 24, left: 32, size: 21, opacity: 0.44, rot: 19, drift: 15 },
-                { top: 28, left: 89, size: 12, opacity: 0.18, rot: 52, drift: -7 },
-                { top: 32, left: 9, size: 15, opacity: 0.26, rot: 24, drift: 10 },
-                { top: 36, left: 61, size: 20, opacity: 0.38, rot: 10, drift: -13 },
-                { top: 40, left: 26, size: 12, opacity: 0.17, rot: 41, drift: 7 },
-                { top: 44, left: 81, size: 16, opacity: 0.30, rot: 16, drift: -11 },
-                { top: 48, left: 46, size: 13, opacity: 0.21, rot: 37, drift: 8 }
-            ];
-            const modalFlakes = [
-                { top: 6, left: 14, size: 16, opacity: 0.34, rot: 15, drift: 10 },
-                { top: 12, left: 82, size: 12, opacity: 0.20, rot: 38, drift: -8 },
-                { top: 18, left: 22, size: 11, opacity: 0.16, rot: 24, drift: 6 },
-                { top: 24, left: 78, size: 19, opacity: 0.40, rot: 9, drift: -12 },
-                { top: 30, left: 12, size: 14, opacity: 0.25, rot: 47, drift: 9 },
-                { top: 36, left: 68, size: 13, opacity: 0.22, rot: 31, drift: -8 },
-                { top: 42, left: 36, size: 17, opacity: 0.35, rot: 18, drift: 11 }
-            ];
-            renderSnowflakes('global-snow-layer', globalFlakes);
-            renderSnowflakes('modal-snow-layer', modalFlakes);
-        }
-
-        function escapeHtml(str) {
-            return String(str ?? '')
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
-        }
-
-        function getUtf8ByteLength(str) {
-            return new Blob([str]).size;
-        }
-
-        function syncFixedHeaderOffset() {
-            const fixedHeader = document.getElementById('fixed-top-header');
-            if (!fixedHeader) return;
-            const h = fixedHeader.getBoundingClientRect().height;
-            if (h > 0) {
-                document.documentElement.style.setProperty('--sticky-header-height', `${Math.ceil(h)}px`);
-            }
-        }
-
-        const currentUser = (tg.initDataUnsafe && tg.initDataUnsafe.user) ? tg.initDataUnsafe.user : null;
-        if (currentUser && currentUser.first_name) {
-            document.getElementById('greeting').innerText = `Привет, ${currentUser.first_name}! 👋`;
-            document.getElementById('profile-user-title').innerText = `Кабинет • ${currentUser.first_name}`;
-        }
-
-        const SYRUP_PRICE = 30;
-        const PORRIDGE_ALT_MILK_PRICE = 100;
-
-        const SYRUPS_LIST = [
-            'Без сиропа', 'Корица', 'Малина', 'Миндаль', 'Имбирный пряник',
-            'Обжаренный лесной орех', 'Фисташка', 'Вишня', 'Ваниль',
-            'Соленая карамель', 'Кокос', 'Лесной орех', 'Карамель',
-            'Лаванда', 'Груша', 'Клубника', 'Черника', 'Зеленое яблоко',
-            'Грецкий орех', 'Темный шоколад', 'Персик', 'Белый шоколад',
-            'Апельсин', 'Слива', 'Каштан', 'Тыква'
-        ];
-        const MILK_LIST = ['Обычное', 'Кокосовое', 'Банановое', 'Миндальное', 'Безлактозное'];
-
-        const HAS_ALT_MILK = ['m1', 'm2', 'm7', 'nc1', 'nc4'];
-        const HAS_SYRUP_LIST = ['m1', 'm2', 'm7', 'b1', 'b7', 'nc1', 'nc4', 'nc5'];
-        const HAS_BUMBLE_MODS = ['b2', 'b3', 'nc2', 'nc3'];
-        const HAS_CINNAMON = ['m1', 'm2', 'm7', 'b1', 'nc1', 'm4'];
-        const DRINK_CATEGORIES = ['seasonal', 'milk', 'black', 'not-coffee'];
-        const FAST_DRINK_IDS = ['s2', 'b1', 'b5', 'b6'];
-
-        const HAS_EGG_CHOICE = ['hb1', 'hb3'];
-        const EGG_CHOICES = ['Глазунья', 'Омлет'];
-        const PORRIDGE_IDS = ['sb1', 'sb5', 'sb8'];
-
-        const SWEET_ADDONS = [
-            { name: 'Сметана 50 г', price: 50 },
-            { name: 'Ежевичный соус 50 г', price: 50 },
-            { name: 'Манговое конфи 50 г', price: 50 },
-            { name: 'Молоко сгущенное 50 г', price: 50 }
-        ];
-
-        const CUSTOM_ADDONS_BY_PROD = {
-            hb1: [
-                { name: 'Охотничья колбаска 60 г', price: 120 },
-                { name: 'Бриошь 50 г', price: 30 },
-                { name: 'Бекон 30 г', price: 50 }
-            ],
-            hb2: [
-                { name: 'Креветки 50 г', price: 150 }
-            ],
-            hb3: [
-                { name: 'Лосось 40 г', price: 150 },
-                { name: 'Бриошь 50 г', price: 30 }
-            ],
-            hb7: [
-                { name: 'Креветки 50 г', price: 150 },
-                { name: 'Бекон 30 г', price: 50 },
-                { name: 'Бриошь 50 г', price: 30 }
-            ],
-            hb15: [
-                { name: 'Бриошь 50 г', price: 30 }
-            ],
-            p1: [
-                { name: 'Креветки 50 г', price: 150 }
-            ],
-            sa2: [
-                { name: 'Креветки 50 г', price: 150 }
-            ],
-            sa3: [
-                { name: 'Креветки 50 г', price: 150 }
-            ]
-        };
-
-        function getAddonsForProduct(prodId, category) {
-            if (CUSTOM_ADDONS_BY_PROD[prodId]) return CUSTOM_ADDONS_BY_PROD[prodId];
-            if (category === 'sweet-bf') return SWEET_ADDONS;
-            return null;
-        }
-
-        const products = [
-            // СЕЗОННОЕ МЕНЮ
-            { id: 's1', title: 'Латте пряная тыква', category: 'seasonal', desc: 'Согревающий сезонный латте с пряной тыквой.', comp: 'Эспрессо, молоко, тыквенная основа, пряности', kbju: 'КБЖУ на 100 мл: 65 ккал | Б: 2.1 | Ж: 2.4 | У: 8.5', img: 'https://images.unsplash.com/photo-1509042239860-f550ce710b93?w=400&q=80', variants: [
-                { id: 1, size: '300 мл', price: 280 },
-                { id: 2, size: '400 мл', price: 330 }
-            ]},
-            { id: 's2', title: 'Фильтр слива', category: 'seasonal', desc: 'Яркий фильтр-кофе с сочным сливовым профилем.', comp: 'Черный фильтр-кофе, натуральная основа слива', kbju: 'КБЖУ на 100 мл: 28 ккал | Б: 0.2 | Ж: 0.1 | У: 6.5', img: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=400&q=80', variants: [
-                { id: 3, size: '200 мл', price: 240 },
-                { id: 4, size: '300 мл', price: 280 }
-            ]},
-            { id: 's3', title: 'Какао апельсин-перец', category: 'seasonal', desc: 'Густой шоколадный напиток с цедрой апельсина и пикантной ноткой перца.', comp: 'Какао, молоко, апельсиновая карамель, розовый перец', kbju: 'КБЖУ на 100 мл: 92 ккал | Б: 3.2 | Ж: 3.8 | У: 11.4', img: 'https://images.unsplash.com/photo-1542990253-0d0f5be5f0ed?w=400&q=80', variants: [
-                { id: 5, size: '200 мл', price: 340 },
-                { id: 6, size: '300 мл', price: 410 }
-            ]},
-            { id: 's4', title: 'Раф каштан-мед', category: 'seasonal', desc: 'Нежный сливочный раф с ореховыми нотами каштана и цветочным медом.', comp: 'Эспрессо, сливки, молоко, мед, сироп каштан', kbju: 'КБЖУ на 100 мл: 115 ккал | Б: 2.5 | Ж: 6.2 | У: 12.1', img: 'https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=400&q=80', variants: [
-                { id: 7, size: '300 мл', price: 360 },
-                { id: 8, size: '400 мл', price: 420 }
-            ]},
-            { id: 's5', title: 'Капучино груша-кардамон', category: 'seasonal', desc: 'Ароматный капучино со сладкой грушей и пряным кардамоном.', comp: 'Эспрессо, молоко, пюре груши, кардамон', kbju: 'КБЖУ на 100 мл: 68 ккал | Б: 2.4 | Ж: 2.6 | У: 8.8', img: 'https://images.unsplash.com/photo-1572442388796-11668a67e53d?w=400&q=80', variants: [
-                { id: 9, size: '300 мл', price: 290 },
-                { id: 10, size: '400 мл', price: 390 }
-            ]},
-
-            // С МОЛОКОМ
-            { id: 'm1', title: 'Капучино', category: 'milk', desc: 'Классический кофейный напиток с балансом эспрессо и бархатистой молочной пены.', comp: 'Эспрессо, молоко', kbju: 'КБЖУ на 100 мл: 52 ккал | Б: 2.6 | Ж: 2.8 | У: 4.2', img: 'https://images.unsplash.com/photo-1572442388796-11668a67e53d?w=400&q=80', variants: [
-                { id: 11, size: '200 мл', price: 240 },
-                { id: 12, size: '300 мл', price: 280 },
-                { id: 13, size: '400 мл', price: 350 }
-            ]},
-            { id: 'm2', title: 'Латте', category: 'milk', desc: 'Мягкий молочный кофе с воздушным слоем пены.', comp: 'Эспрессо, молоко', kbju: 'КБЖУ на 100 мл: 56 ккал | Б: 2.8 | Ж: 3.0 | У: 4.5', img: 'https://images.unsplash.com/photo-1561882468-9110e03e0f78?w=400&q=80', variants: [
-                { id: 14, size: '300 мл', price: 260 },
-                { id: 15, size: '400 мл', price: 290 }
-            ]},
-            { id: 'm3', title: 'Раф арахис', category: 'milk', desc: 'Сливочно-кофейный десертный напиток с густой арахисовой пастой.', comp: 'Эспрессо, сливки, молоко, арахисовая паста', kbju: 'КБЖУ на 100 мл: 135 ккал | Б: 3.8 | Ж: 8.5 | У: 10.4', img: 'https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=400&q=80', variants: [
-                { id: 16, size: '200 мл', price: 350 },
-                { id: 17, size: '300 мл', price: 410 }
-            ]},
-            { id: 'm4', title: 'Раф классика', category: 'milk', desc: 'Взбитые паром сливки с эспрессо и нежной ванильной сладостью.', comp: 'Эспрессо, сливки 10%, ванильный сахар', kbju: 'КБЖУ на 100 мл: 110 ккал | Б: 2.6 | Ж: 6.8 | У: 9.5', img: 'https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=400&q=80', variants: [
-                { id: 18, size: '300 мл', price: 310 },
-                { id: 19, size: '400 мл', price: 340 }
-            ]},
-            { id: 'm5', title: 'Раф марципан', category: 'milk', desc: 'Бархатистый раф с ярким миндально-марципановым вкусом.', comp: 'Эспрессо, сливки, марципановая основа', kbju: 'КБЖУ на 100 мл: 118 ккал | Б: 2.7 | Ж: 6.9 | У: 11.2', img: 'https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=400&q=80', variants: [
-                { id: 20, size: '200 мл', price: 370 },
-                { id: 21, size: '300 мл', price: 410 }
-            ]},
-            { id: 'm6', title: 'Раф фисташка', category: 'milk', desc: 'Нежный сливочный раф с натуральной фисташковой пастой.', comp: 'Эспрессо, сливки, фисташковая паста', kbju: 'КБЖУ на 100 мл: 128 ккал | Б: 3.2 | Ж: 7.8 | У: 10.8', img: 'https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=400&q=80', variants: [
-                { id: 22, size: '200 мл', price: 390 },
-                { id: 23, size: '300 мл', price: 430 }
-            ]},
-            { id: 'm7', title: 'Флэт уайт', category: 'milk', desc: 'Насыщенный кофейный вкус на основе двойного эспрессо и тонкого слоя молока.', comp: 'Двойной эспрессо, молоко', kbju: 'КБЖУ на 100 мл: 48 ккал | Б: 2.5 | Ж: 2.6 | У: 3.9', img: 'https://images.unsplash.com/photo-1557006021-b85faa2bc5e2?w=400&q=80', variants: [
-                { id: 24, size: '200 мл', price: 260 }
-            ]},
-
-            // ЧЕРНЫЙ
-            { id: 'b1', title: 'Американо', category: 'black', desc: 'Классический черный кофе на основе эспрессо и горячей воды.', comp: 'Эспрессо, вода', kbju: 'КБЖУ на 100 мл: 2 ккал | Б: 0.1 | Ж: 0 | У: 0.3', img: 'https://images.unsplash.com/photo-1551030173-122aabc4489c?w=400&q=80', variants: [
-                { id: 25, size: '200 мл', price: 230 },
-                { id: 26, size: '300 мл', price: 260 },
-                { id: 27, size: '400 мл', price: 290 }
-            ]},
-            { id: 'b2', title: 'Бамбл апельсин на соке', category: 'black', desc: 'Слоеный кофейный напиток с апельсиновым соком и карамелью.', comp: 'Эспрессо, апельсиновый сок, сироп', kbju: 'КБЖУ на 100 мл: 45 ккал | Б: 0.5 | Ж: 0.1 | У: 10.6', img: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=400&q=80', variants: [
-                { id: 28, size: '300 мл', price: 350 },
-                { id: 29, size: '400 мл', price: 390 }
-            ]},
-            { id: 'b3', title: 'Бамбл апельсин на фреше', category: 'black', desc: 'Яркий бамбл на свежевыжатом апельсиновом фреше и шоте эспрессо.', comp: 'Эспрессо, апельсиновый фреш, сироп', kbju: 'КБЖУ на 100 мл: 48 ккал | Б: 0.7 | Ж: 0.2 | У: 11.0', img: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=400&q=80', variants: [
-                { id: 30, size: '300 мл', price: 430 },
-                { id: 31, size: '400 мл', price: 490 }
-            ]},
-            { id: 'b4', title: 'Бамбл гранатовый', category: 'black', desc: 'Терпкий баланс гранатового сока и насыщенного эспрессо.', comp: 'Эспрессо, гранатовый сок, сироп', kbju: 'КБЖУ на 100 мл: 52 ккал | Б: 0.3 | Ж: 0.1 | У: 12.5', img: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=400&q=80', variants: [
-                { id: 32, size: '300 мл', price: 390 }
-            ]},
-            { id: 'b5', title: 'Фильтр', category: 'black', desc: 'Чистый черный кофе альтернативного заваривания из отборного зерна.', comp: 'Зерновой кофе свежей обжарки, вода', kbju: 'КБЖУ на 100 мл: 2 ккал | Б: 0.2 | Ж: 0 | У: 0.2', img: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=400&q=80', variants: [
-                { id: 33, size: '200 мл', price: 220 },
-                { id: 34, size: '300 мл', price: 260 }
-            ]},
-            { id: 'b6', title: 'Эспрессо', category: 'black', desc: 'Плотное сердце кофейной классики.', comp: '100% арабика свежей обжарки, вода', kbju: 'КБЖУ на порцию: 4 ккал | Б: 0.2 | Ж: 0.1 | У: 0.5', img: 'https://images.unsplash.com/photo-1510591509098-f4fdc6d0ff04?w=400&q=80', variants: [
-                { id: 35, size: '36 мл', price: 190 }
-            ]},
-            { id: 'b7', title: 'Эспрессо-тоник', category: 'black', desc: 'Освежающий микс сухого индиан-тоника и двойного эспрессо.', comp: 'Эспрессо, тоник, лед', kbju: 'КБЖУ на 100 мл: 34 ккал | Б: 0.1 | Ж: 0 | У: 8.5', img: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=400&q=80', variants: [
-                { id: 36, size: '300 мл', price: 340 },
-                { id: 37, size: '400 мл', price: 390 }
-            ]},
-
-            // НЕ КОФЕ
-            { id: 'nc1', title: 'Какао', category: 'not-coffee', desc: 'Насыщенный согревающий шоколадный напиток на молоке.', comp: 'Натуральный какао-порошок, молоко', kbju: 'КБЖУ на 100 мл: 84 ккал | Б: 3.4 | Ж: 3.6 | У: 9.8', img: 'https://images.unsplash.com/photo-1542990253-0d0f5be5f0ed?w=400&q=80', variants: [
-                { id: 38, size: '200 мл', price: 310 },
-                { id: 39, size: '300 мл', price: 360 }
-            ]},
-            { id: 'nc2', title: 'Матча-апельсин', category: 'not-coffee', desc: 'Тонизирующий японский чай матча в сочетании с апельсиновым соком.', comp: 'Чай матча, апельсиновый сок', kbju: 'КБЖУ на 100 мл: 42 ккал | Б: 0.6 | Ж: 0.1 | У: 9.8', img: 'https://images.unsplash.com/photo-1515823662972-da6a2e4d3002?w=400&q=80', variants: [
-                { id: 40, size: '300 мл', price: 370 }
-            ]},
-            { id: 'nc3', title: 'Матча-апельсин фреш', category: 'not-coffee', desc: 'Японский зеленый чай матча на свежевыжатом апельсиновом фреше.', comp: 'Чай матча, апельсиновый фреш', kbju: 'КБЖУ на 100 мл: 45 ккал | Б: 0.8 | Ж: 0.2 | У: 10.2', img: 'https://images.unsplash.com/photo-1515823662972-da6a2e4d3002?w=400&q=80', variants: [
-                { id: 41, size: '300 мл', price: 470 }
-            ]},
-            { id: 'nc4', title: 'Матча-латте', category: 'not-coffee', desc: 'Мягкий напиток из японского пудрового зеленого чая со взбитым молоком.', comp: 'Чай матча, молоко', kbju: 'КБЖУ на 100 мл: 54 ккал | Б: 3.0 | Ж: 2.8 | У: 4.4', img: 'https://images.unsplash.com/photo-1515823662972-da6a2e4d3002?w=400&q=80', variants: [
-                { id: 42, size: '200 мл', price: 270 },
-                { id: 43, size: '300 мл', price: 310 }
-            ]},
-            { id: 'nc5', title: 'Матча-тоник', category: 'not-coffee', desc: 'Бодрящий прохладный напиток с чаем матча и классическим тоником.', comp: 'Чай матча, тоник, лед', kbju: 'КБЖУ на 100 мл: 35 ккал | Б: 0.3 | Ж: 0 | У: 8.4', img: 'https://images.unsplash.com/photo-1515823662972-da6a2e4d3002?w=400&q=80', variants: [
-                { id: 44, size: '300 мл', price: 310 },
-                { id: 45, size: '400 мл', price: 350 }
-            ]},
-            { id: 'nc6', title: 'Молочный коктейль ваниль', category: 'not-coffee', desc: 'Густой классический милкшейк со сливочным пломбиром и ванилью.', comp: 'Молоко, сливочное мороженое, ваниль', kbju: 'КБЖУ на 100 мл: 125 ккал | Б: 3.1 | Ж: 6.4 | У: 14.2', img: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?w=400&q=80', variants: [
-                { id: 46, size: '300 мл', price: 380 },
-                { id: 47, size: '400 мл', price: 430 }
-            ]},
-            { id: 'nc7', title: 'Молочный коктейль шоколад', category: 'not-coffee', desc: 'Насыщенный шоколадный милкшейк со сливочным мороженым.', comp: 'Молоко, мороженое, шоколадный топпинг', kbju: 'КБЖУ на 100 мл: 138 ккал | Б: 3.4 | Ж: 6.8 | У: 16.5', img: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?w=400&q=80', variants: [
-                { id: 48, size: '300 мл', price: 380 },
-                { id: 49, size: '400 мл', price: 430 }
-            ]},
-            { id: 'nc8', title: 'Молочный коктейль ягоды', category: 'not-coffee', desc: 'Нежный сливочный коктейль со спелыми ягодами.', comp: 'Молоко, мороженое, ягодное пюре', kbju: 'КБЖУ на 100 мл: 122 ккал | Б: 2.9 | Ж: 5.8 | У: 15.1', img: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?w=400&q=80', variants: [
-                { id: 50, size: '300 мл', price: 390 },
-                { id: 51, size: '400 мл', price: 440 }
-            ]},
-            { id: 'nc9', title: 'Смузи зелёный', category: 'not-coffee', desc: 'Витаминный густой смузи из зеленых фруктов и зелени.', comp: 'Яблоко, банан, шпинат, киви', kbju: 'КБЖУ на 100 мл: 58 ккал | Б: 0.9 | Ж: 0.3 | У: 13.2', img: 'https://images.unsplash.com/photo-1610970881699-44a5587cabec?w=400&q=80', variants: [
-                { id: 52, size: '300 мл', price: 420 },
-                { id: 53, size: '400 мл', price: 460 }
-            ]},
-            { id: 'nc10', title: 'Смузи клубника-банан', category: 'not-coffee', desc: 'Классическое сочетание спелой клубники и сладкого банана.', comp: 'Клубника, банан, сок', kbju: 'КБЖУ на 100 мл: 64 ккал | Б: 0.8 | Ж: 0.2 | У: 14.8', img: 'https://images.unsplash.com/photo-1505252585461-04db1eb84625?w=400&q=80', variants: [
-                { id: 54, size: '300 мл', price: 420 },
-                { id: 55, size: '400 мл', price: 460 }
-            ]},
-            { id: 'nc11', title: 'Смузи ягодный', category: 'not-coffee', desc: 'Густой освежающий микс лесных и садовых ягод.', comp: 'Малина, черная смородина, клубника, банан', kbju: 'КБЖУ на 100 мл: 61 ккал | Б: 0.7 | Ж: 0.2 | У: 14.0', img: 'https://images.unsplash.com/photo-1505252585461-04db1eb84625?w=400&q=80', variants: [
-                { id: 56, size: '300 мл', price: 420 },
-                { id: 57, size: '400 мл', price: 460 }
-            ]},
-
-            // СЫТНЫЕ ЗАВТРАКИ
-            { id: 'hb1', title: 'Английский завтрак', desc: '435 г', category: 'hearty-bf', comp: 'Яйцо, бриошь, охотничья колбаска, белая фасоль в томатном соусе, огурец, бекон, томаты черри, кисло-сладкий соус, лимонный сок', kbju: 'Порция 435 г: 931 ккал | Б: 30 | Ж: 82.2 | У: 18.7', img: 'https://images.unsplash.com/photo-1533089860892-a7c6f0a88666?w=400&q=80', variants: [{ id: 58, size: '', price: 610 }] },
-            { id: 'hb2', title: 'Белковый омлет с креветками', desc: '130 г', category: 'hearty-bf', comp: 'Яйцо, тигровые креветки, томаты черри, авокадо хасс', kbju: 'Порция 130 г: 257 ккал | Б: 23.4 | Ж: 16.4 | У: 4.7', img: 'https://images.unsplash.com/photo-1510693206972-df098062cb71?w=400&q=80', variants: [{ id: 59, size: '', price: 650 }] },
-            { id: 'hb3', title: 'Дальневосточный завтрак', desc: '260 г', category: 'hearty-bf', comp: 'Яйцо, бриошь, томаты черри, лосось, творожный сыр, красная икра, сливочное масло, сыр фета, зелень, сливки', kbju: 'Порция 260 г: 790 ккал | Б: 28.1 | Ж: 73.3 | У: 4.9', img: 'https://images.unsplash.com/photo-1525351484163-7529414344d8?w=400&q=80', variants: [{ id: 60, size: '', price: 810 }] },
-            { id: 'hb4', title: 'Зеленый омлет с сыром фета', desc: '140 г', category: 'hearty-bf', comp: 'Яйцо, огурец, шпинат, сыр фета, сельдерей, авокадо хасс', kbju: 'Порция 140 г: 258 ккал | Б: 16.8 | Ж: 19 | У: 6.2', img: 'https://images.unsplash.com/photo-1510693206972-df098062cb71?w=400&q=80', variants: [{ id: 61, size: '', price: 390 }] },
-            { id: 'hb5', title: 'Блинчики с курицей', desc: '210 г', category: 'hearty-bf', comp: 'Куриное филе, пшеничная мука, яйцо, молоко, дижонская горчица, каперсы, соус с тунцом, чеснок, паприка, лимонный сок', kbju: 'Порция 210 г: 676 ккал | Б: 23.9 | Ж: 53.3 | У: 23.9', img: 'https://images.unsplash.com/photo-1519676867240-f03562e64548?w=400&q=80', variants: [{ id: 62, size: '', price: 450 }] },
-            { id: 'hb6', title: 'Блинчики с лососем', desc: '220 г', category: 'hearty-bf', comp: 'Творожный сыр, лосось, пшеничная мука, молоко, яйцо', kbju: 'Порция 220 г: 444 ккал | Б: 20.9 | Ж: 28.4 | У: 24.2', img: 'https://images.unsplash.com/photo-1519676867240-f03562e64548?w=400&q=80', variants: [{ id: 63, size: '', price: 580 }] },
-            { id: 'hb7', title: 'Скрембл с креветками и беконом', desc: '400 г', category: 'hearty-bf', comp: 'Яйцо, бекон, тигровые креветки, бриошь, вяленые томаты, петрушка, лимонный сок, сливки', kbju: 'Порция 400 г: 1048 ккал | Б: 32 | Ж: 90.8 | У: 30', img: 'https://images.unsplash.com/photo-1525351484163-7529414344d8?w=400&q=80', variants: [{ id: 64, size: '', price: 790 }] },
-            { id: 'hb9', title: 'Драники с лососем', desc: '260 г', category: 'hearty-bf', comp: 'Картофель, лосось, творожный сыр, яйцо, укроп, кукурузный крахмал', kbju: 'Порция 260 г: 546 ккал | Б: 26 | Ж: 32.8 | У: 34.3', img: 'https://images.unsplash.com/photo-1541519227354-08fa5d50c44d?w=400&q=80', variants: [{ id: 66, size: '', price: 630 }] },
-            { id: 'hb10', title: 'Драники с курицей в сливочном соусе', desc: '220 г', category: 'hearty-bf', comp: 'Картофель, куриное филе, сливки, яйцо, укроп, чеснок, паприка, кукурузный крахмал', kbju: 'Порция 220 г: 385 ккал | Б: 27.3 | Ж: 15 | У: 33.4', img: 'https://images.unsplash.com/photo-1541519227354-08fa5d50c44d?w=400&q=80', variants: [{ id: 67, size: '', price: 490 }] },
-            { id: 'hb11', title: 'Круассан с курицей и скремблом', desc: '195 г', category: 'hearty-bf', comp: 'Круассан, куриное филе, яйцо, томаты черри, огурец, дижонская горчица, каперсы, соус с тунцом, чеснок, паприка, лимонный сок', kbju: 'Порция 195 г: 460 ккал | Б: 18.5 | Ж: 29.1 | У: 29.8', img: 'https://images.unsplash.com/photo-1555507036-ab1f4038808a?w=400&q=80', variants: [{ id: 68, size: '', price: 530 }] },
-            { id: 'hb12', title: 'Круассан с лососем и творожным сыром', desc: '160 г', category: 'hearty-bf', comp: 'Круассан, лосось, творожный сыр, яйцо, авокадо хасс, огурец, сыр фета, зелень, сливки', kbju: 'Порция 160 г: 370 ккал | Б: 16 | Ж: 23.7 | У: 22.4', img: 'https://images.unsplash.com/photo-1555507036-ab1f4038808a?w=400&q=80', variants: [{ id: 69, size: '', price: 650 }] },
-            { id: 'hb13', title: 'Оладьи из цукини с запеченной курицей', desc: '165 г', category: 'hearty-bf', comp: 'Цукини, куриное филе, сметана, пшеничная мука, яйцо, дижонская горчица, каперсы, соус с тунцом, чеснок, паприка, лимонный сок', kbju: 'Порция 165 г: 462 ккал | Б: 19.6 | Ж: 36.1 | У: 15.2', img: 'https://images.unsplash.com/photo-1541519227354-08fa5d50c44d?w=400&q=80', variants: [{ id: 70, size: '', price: 510 }] },
-            { id: 'hb14', title: 'Оладьи из цукини с пряной сметаной', desc: '140 г', category: 'hearty-bf', comp: 'Цукини, сметана, яйцо, пшеничная мука, чеснок, укроп, петрушка', kbju: 'Порция 140 г: 329 ккал | Б: 13.6 | Ж: 23.4 | У: 15.8', img: 'https://images.unsplash.com/photo-1541519227354-08fa5d50c44d?w=400&q=80', variants: [{ id: 71, size: '', price: 460 }] },
-            { id: 'hb15', title: 'Скрембл с запеченной курицей в сливочном соусе', desc: '185 г', category: 'hearty-bf', comp: 'Яйцо, куриное филе, томаты черри, авокадо хасс, сливки, чеснок, паприка', kbju: 'Порция 185 г: 574 ккал | Б: 24.2 | Ж: 50.1 | У: 6.3', img: 'https://images.unsplash.com/photo-1525351484163-7529414344d8?w=400&q=80', variants: [{ id: 72, size: '', price: 610 }] },
-            { id: 'hb16', title: 'Омлет с хрустящей курочкой', desc: '284 г', category: 'hearty-bf', comp: 'Яйцо, куриное филе в хрустящей панировке, томаты черри, сливки, паприка', kbju: 'Порция 284 г: 531 ккал | Б: 29.3 | Ж: 38.9 | У: 11.4', img: 'https://images.unsplash.com/photo-1510693206972-df098062cb71?w=400&q=80', variants: [{ id: 87, size: '', price: 510 }] },
-
-            // СЛАДКИЕ ЗАВТРАКИ
-            { id: 'hb8', title: 'Сырник классический, 1 шт', desc: '42 г', category: 'sweet-bf', comp: 'Творог 9%, яйцо, манная крупа, сахар, ванилин', kbju: 'Порция 42 г: 50 ккал | Б: 2.8 | Ж: 2.9 | У: 2.9', img: 'https://images.unsplash.com/photo-1565299543923-37dd37887442?w=400&q=80', variants: [{ id: 65, size: '', price: 100 }] },
-            { id: 'sb1', title: 'Бельгийская рисовая каша', desc: '340 г', category: 'sweet-bf', comp: 'Рисовая крупа, молоко, сливки, сливочное масло, тростниковый сахар, свежая клубника, голубика', kbju: 'Порция 340 г: 575 ккал | Б: 6.8 | Ж: 18.4 | У: 93.2', img: 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&q=80', variants: [{ id: 73, size: '', price: 350 }] },
-            { id: 'sb2', title: 'Блинчики креп-сюзетт', desc: '220 г', category: 'sweet-bf', comp: 'Пшеничная мука, молоко, яйцо, апельсин, сливочное масло', kbju: 'Порция 220 г: 429 ккал | Б: 7.9 | Ж: 24.9 | У: 44.2', img: 'https://images.unsplash.com/photo-1519676867240-f03562e64548?w=400&q=80', variants: [{ id: 74, size: '', price: 400 }] },
-            { id: 'sb3', title: 'Блинчики с крем-чизом и ежевичным соусом', desc: '230 г', category: 'sweet-bf', comp: 'Пшеничная мука, молоко, яйцо, творожный сыр, сливки, ежевика, сахарная пудра', kbju: 'Порция 230 г: 469 ккал | Б: 10.1 | Ж: 23.5 | У: 52', img: 'https://images.unsplash.com/photo-1519676867240-f03562e64548?w=400&q=80', variants: [{ id: 75, size: '', price: 410 }] },
-            { id: 'sb4', title: 'Креп-паста с пломбиром', desc: '280 г', category: 'sweet-bf', comp: 'Пшеничная мука, молоко, яйцо, мороженое пломбир, ежевика, голубика', kbju: 'Порция 280 г: 557 ккал | Б: 12 | Ж: 25.5 | У: 68.9', img: 'https://images.unsplash.com/photo-1519676867240-f03562e64548?w=400&q=80', variants: [{ id: 76, size: '', price: 530 }] },
-            { id: 'sb5', title: 'Пшенная каша на топленом молоке с ягодами', desc: '316 г', category: 'sweet-bf', comp: 'Пшено, топленое молоко, сливки, сливочное масло, свежая клубника, голубика', kbju: 'Порция 316 г: 452 ккал | Б: 8.5 | Ж: 20.2 | У: 58.5', img: 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&q=80', variants: [{ id: 77, size: '', price: 390 }] },
-            { id: 'sb6', title: 'Сырники с крем-брюле', desc: '175 г', category: 'sweet-bf', comp: 'Творог 9%, творожный сыр, вареная сгущенка, сливки, яйцо, манная крупа, сахар, ванилин', kbju: 'Порция 175 г: 495 ккал | Б: 22.4 | Ж: 31.5 | У: 29.4', img: 'https://images.unsplash.com/photo-1565299543923-37dd37887442?w=400&q=80', variants: [{ id: 78, size: '', price: 390 }] },
-            { id: 'sb7', title: 'Сырники с крем-чизом и манговым конфи', desc: '205 г', category: 'sweet-bf', comp: 'Творог 9%, творожный сыр, манговое конфи, сливки, яйцо, манная крупа, сахар, ванилин', kbju: 'Порция 205 г: 541 ккал | Б: 22.4 | Ж: 32.2 | У: 40.2', img: 'https://images.unsplash.com/photo-1565299543923-37dd37887442?w=400&q=80', variants: [{ id: 79, size: '', price: 410 }] },
-            { id: 'sb8', title: 'Шоколадная овсянка с бананом', desc: '285 г', category: 'sweet-bf', comp: 'Овсяные хлопья, молоко, банан, какао, заменитель сахара', kbju: 'Порция 285 г: 217 ккал | Б: 8.8 | Ж: 6 | У: 29.9', img: 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&q=80', variants: [{ id: 80, size: '', price: 350 }] },
-
-            // ПАСТА
-            { id: 'p1', title: 'Паста с креветками и томатами', desc: '320 г', category: 'pasta', comp: 'Спагетти, тигровые креветки, томаты черри, шпинат, пармезан, сливки, пикантный соус', kbju: 'Порция 320 г: 637 ккал | Б: 25.3 | Ж: 43.5 | У: 33.3', img: 'https://images.unsplash.com/photo-1563379926898-05f4575a45d8?w=400&q=80', variants: [{ id: 81, size: '', price: 790 }] },
-            { id: 'p2', title: 'Паста с курицей и грибами', desc: '290 г', category: 'pasta', comp: 'Спагетти, куриное филе, шампиньоны, пармезан, сливки, чеснок, паприка', kbju: 'Порция 290 г: 621 ккал | Б: 34.8 | Ж: 40 | У: 27.6', img: 'https://images.unsplash.com/photo-1612874742237-6526221588e3?w=400&q=80', variants: [{ id: 82, size: '', price: 650 }] },
-
-            // САЛАТЫ
-            { id: 'sa1', title: 'Зеленый салат со страчателлой', desc: '180 г', category: 'salads', comp: 'Авокадо хасс, огурец, страчателла, бобы эдамаме, смесь семян, лимонный сок, оливковое масло', kbju: 'Порция 180 г: 358 ккал | Б: 8.1 | Ж: 32.4 | У: 10.3', img: 'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=400&q=80', variants: [{ id: 83, size: '', price: 450 }] },
-            { id: 'sa2', title: 'Салат креветки с апельсинами', desc: '265 г', category: 'salads', comp: 'Тигровые креветки, апельсин, томаты черри, руккола, сливочное и оливковое масло, лимонный сок, соевый соус', kbju: 'Порция 265 г: 374 ккал | Б: 11.9 | Ж: 30.5 | У: 11.9', img: 'https://images.unsplash.com/photo-1540420773420-3366772f4999?w=400&q=80', variants: [{ id: 84, size: '', price: 750 }] },
-            { id: 'sa3', title: 'Цезарь с креветками', desc: '185 г', category: 'salads', comp: 'Тигровые креветки, томаты черри, гренки, пармезан, соус цезарь (дижонская горчица, тунец, каперсы, чеснок, яйцо, лимонный сок)', kbju: 'Порция 185 г: 542 ккал | Б: 17.8 | Ж: 46.4 | У: 12.2', img: 'https://images.unsplash.com/photo-1550304943-4f24f54ddde9?w=400&q=80', variants: [{ id: 85, size: '', price: 650 }] },
-            { id: 'sa4', title: 'Цезарь с курицей', desc: '165 г', category: 'salads', comp: 'Куриное филе, томаты черри, гренки, пармезан, соус цезарь (дижонская горчица, тунец, каперсы, чеснок, паприка, яйцо, лимонный сок)', kbju: 'Порция 165 г: 457 ккал | Б: 15.2 | Ж: 38 | У: 12.2', img: 'https://images.unsplash.com/photo-1550304943-4f24f54ddde9?w=400&q=80', variants: [{ id: 86, size: '', price: 570 }] }
-        ];
-
-        let cart = {};
-        let cartKeysList = [];
-        let currentView = 'menu';
-        let currentCategory = 'seasonal';
-        let menuViewMode = 'grid'; // 'grid' по умолчанию (2 в ряд) или 'list'
-        let modalState = null;
-        let stopList = new Set();
-        let isSubmittingOrder = false;
-        let orderStatusTimer = null;
-        let pollErrorCount = 0;
-        let authExpired = false;
-
-        // === ХРАНИЛИЩЕ ДАННЫХ (LOCALSTORAGE + TELEGRAM CLOUDSTORAGE) ===
-        let userFavorites = [];
-        let userHistory = [];
-        let activeOrderState = null;
-
-        function updateCategoriesFade() {
-            const wrap = document.getElementById('categories-wrap');
-            const bar = document.getElementById('categories-bar');
-            if (!wrap || !bar) return;
-
-            const scrollLeft = bar.scrollLeft;
-            const maxScroll = bar.scrollWidth - bar.clientWidth;
-
-            wrap.classList.toggle('can-scroll-left', scrollLeft > 2);
-            wrap.classList.toggle('can-scroll-right', maxScroll - scrollLeft > 2);
-        }
-
-        function initCategoriesScrollFade() {
-            const bar = document.getElementById('categories-bar');
-            const fixedHeader = document.getElementById('fixed-top-header');
-            if (bar) {
-                bar.addEventListener('scroll', updateCategoriesFade, { passive: true });
-            }
-            window.addEventListener('resize', () => {
-                updateCategoriesFade();
-                syncFixedHeaderOffset();
-            }, { passive: true });
-            if (typeof ResizeObserver === 'function' && fixedHeader) {
-                new ResizeObserver(syncFixedHeaderOffset).observe(fixedHeader);
-            }
-            requestAnimationFrame(() => {
-                updateCategoriesFade();
-                syncFixedHeaderOffset();
-            });
-        }
-
-        function showScreen(screenId) {
-            ['menu', 'profile', 'profile-favs', 'profile-history', 'checkout'].forEach(id => {
-                document.getElementById(id).style.display = (id === screenId) ? 'block' : 'none';
-            });
-            currentView = screenId;
-            window.scrollTo(0, 0);
-            if (screenId === 'menu') {
-                updateCategoriesFade();
-                syncFixedHeaderOffset();
-            }
-            updateMainButton();
-        }
-
-        function openExternalLink(url, name) {
-            if (!url) {
-                tg.showAlert(`Ссылка на «${name}» скоро появится.`);
-                return;
-            }
-            if (tg.openLink) {
-                tg.openLink(url);
-            } else {
-                window.open(url, '_blank');
-            }
-        }
-
-        async function fetchStopList() {
-            try {
-                let res = await fetch(`${BACKEND_URL}/stoplist`);
-                if (!res.ok) return;
-                let data = await res.json();
-                if (data.ok && Array.isArray(data.stoplist)) {
-                    stopList = new Set(data.stoplist);
-                    if (currentView === 'menu') renderItems(currentCategory);
-                    if (currentView === 'checkout') renderCheckoutCart();
-                }
-            } catch (e) {}
-        }
-
-        function saveCartData() {
-            try { localStorage.setItem('calido_cart', JSON.stringify(cart)); } catch (e) {}
-        }
-
-        function loadStorageData() {
-            try {
-                let savedView = localStorage.getItem('calido_view_mode');
-                if (savedView === 'list' || savedView === 'grid') {
-                    menuViewMode = savedView;
-                }
-
-                let localFav = localStorage.getItem('calido_favs');
-                if (localFav) {
-                    let parsed = JSON.parse(localFav);
-                    if (Array.isArray(parsed)) userFavorites = parsed;
-                }
-                let localHist = localStorage.getItem('calido_hist');
-                if (localHist) {
-                    let parsed = JSON.parse(localHist);
-                    if (Array.isArray(parsed)) userHistory = parsed;
-                }
-
-                let localCart = localStorage.getItem('calido_cart');
-                if (localCart) {
-                    let parsedCart = JSON.parse(localCart);
-                    if (parsedCart && typeof parsedCart === 'object') {
-                        for (let k in parsedCart) {
-                            let it = parsedCart[k];
-                            const n = Number(it && it.count);
-                            if (it && it.config && Number.isInteger(n) && n >= 1 && n <= 50) {
-                                let built = buildItemFromConfig(it.config);
-                                if (built) {
-                                    addBuiltItemToCart(built, n, false);
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (e) {}
-
-            syncViewToggleButton();
-
-            if (tg.CloudStorage) {
-                try {
-                    tg.CloudStorage.getItems(['calido_favs', 'calido_hist'], (err, values) => {
-                        if (!err && values) {
-                            if (values.calido_favs) {
-                                try {
-                                    let parsed = JSON.parse(values.calido_favs);
-                                    if (Array.isArray(parsed)) {
-                                        userFavorites = parsed;
-                                        localStorage.setItem('calido_favs', values.calido_favs);
-                                    }
-                                } catch (e) {}
-                            }
-                            if (values.calido_hist) {
-                                try {
-                                    let parsed = JSON.parse(values.calido_hist);
-                                    if (Array.isArray(parsed)) {
-                                        userHistory = parsed;
-                                        localStorage.setItem('calido_hist', values.calido_hist);
-                                    }
-                                } catch (e) {}
-                            }
-                            if (currentView === 'profile') renderProfileMain();
-                            if (currentView === 'profile-favs') renderFavoritesList();
-                            if (currentView === 'profile-history') renderHistoryList();
-                        }
-                    });
-                } catch (e) {}
-            }
-        }
-
-        function syncViewToggleButton() {
-            const btn = document.getElementById('view-toggle-btn');
-            if (!btn) return;
-            if (menuViewMode === 'grid') {
-                btn.innerHTML = LIST_ICON_SVG;
-                btn.title = 'Переключить на список';
-            } else {
-                btn.innerHTML = GRID_ICON_SVG;
-                btn.title = 'Переключить на сетку (2 в ряд)';
-            }
-        }
-
-        function toggleMenuViewMode() {
-            menuViewMode = (menuViewMode === 'grid') ? 'list' : 'grid';
-            try { localStorage.setItem('calido_view_mode', menuViewMode); } catch (e) {}
-            syncViewToggleButton();
-            renderItems(currentCategory);
-        }
-
-        function saveToCloudSafe(key, list) {
-            if (!tg.CloudStorage) return;
-            try {
-                let trimmed = list.slice();
-                let str = JSON.stringify(trimmed);
-                while (getUtf8ByteLength(str) > 3900 && trimmed.length > 0) {
-                    trimmed.pop();
-                    str = JSON.stringify(trimmed);
-                }
-                tg.CloudStorage.setItem(key, str);
-            } catch (e) {}
-        }
-
-        function saveFavoritesData() {
-            if (userFavorites.length > 20) userFavorites = userFavorites.slice(0, 20);
-            let compactFavs = userFavorites.map(f => ({ config: f.config }));
-            let str = JSON.stringify(compactFavs);
-            try { localStorage.setItem('calido_favs', str); } catch (e) {}
-            saveToCloudSafe('calido_favs', compactFavs);
-        }
-
-        function saveHistoryData() {
-            if (userHistory.length > 15) userHistory = userHistory.slice(0, 15);
-            let compactHist = userHistory.map(h => ({
-                date: h.date,
-                total: h.total,
-                items: (h.items || []).map(it => ({ count: it.count, config: it.config }))
-            }));
-            let str = JSON.stringify(compactHist);
-            try { localStorage.setItem('calido_hist', str); } catch (e) {}
-            saveToCloudSafe('calido_hist', compactHist.slice(0, 7));
-        }
-
-        // === ФУНКЦИИ ВРЕМЕНИ И ГРАФИКА РАБОТЫ (САРАТОВ UTC+4) ===
-        function getSaratovTime() {
-            const now = new Date();
-            const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-            const saratovDate = new Date(utcMs + (4 * 3600000));
-            return {
-                dateObj: saratovDate,
-                day: saratovDate.getDay(),
-                hours: saratovDate.getHours(),
-                minutes: saratovDate.getMinutes(),
-                totalMinutes: saratovDate.getHours() * 60 + saratovDate.getMinutes()
-            };
-        }
-
-        function formatMinToHHMM(totalMin) {
-            let h = Math.floor(totalMin / 60);
-            let m = totalMin % 60;
-            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-        }
-
-        function getScheduleRules() {
-            const st = getSaratovTime();
-            const isWeekend = (st.day === 0 || st.day === 6);
-            
-            const drinksOpen = isWeekend ? (8 * 60) : (7 * 60 + 30);
-            const drinksClose = 21 * 60;
-            
-            const kitchenOpen = isWeekend ? (9 * 60) : (7 * 60 + 30);
-            const kitchenClose = isWeekend ? (15 * 60) : (14 * 60 + 45);
-
-            return {
-                isWeekend,
-                nowMin: st.totalMinutes,
-                drinksOpen,
-                drinksClose,
-                kitchenOpen,
-                kitchenClose,
-                isCafeClosedForToday: st.totalMinutes >= drinksClose,
-                isKitchenClosedForToday: st.totalMinutes >= kitchenClose
-            };
-        }
-
-        function updateScheduleBanner() {
-            const rules = getScheduleRules();
-            const banner = document.getElementById('schedule-info');
-            const kOpenStr = formatMinToHHMM(rules.kitchenOpen);
-            const kCloseStr = formatMinToHHMM(rules.kitchenClose);
-            const dOpenStr = formatMinToHHMM(rules.drinksOpen);
-
-            if (rules.isCafeClosedForToday) {
-                banner.className = 'schedule-banner closed-alert';
-                banner.innerHTML = `🌙 <strong>Кофейня закрыта до ${dOpenStr}</strong>`;
-            } else if (rules.isKitchenClosedForToday) {
-                banner.className = 'schedule-banner';
-                banner.innerHTML = `☕️ Напитки до 21:00  |  🍳 <strong>Кухня работает до ${kCloseStr}</strong> (сегодня прием заказов по кухне завершен)`;
-            } else {
-                banner.className = 'schedule-banner';
-                banner.innerHTML = `☕️ Напитки: ${dOpenStr}–21:00  |  🍳 <strong>Кухня работает с ${kOpenStr} до ${kCloseStr}</strong>`;
-            }
-        }
-
-        // === ЖИВОЙ СТАТУС ЗАКАЗА С СЕРВЕРА (ПАУЗА В ФОНЕ + СТОП ПРИ 401) ===
-        function scheduleNextOrderPoll() {
-            if (orderStatusTimer) clearTimeout(orderStatusTimer);
-            if (document.hidden || authExpired) return;
-            let baseDelay = activeOrderState ? 8000 : 30000;
-            let delay = pollErrorCount > 0 ? Math.min(60000, baseDelay * Math.pow(2, pollErrorCount)) : baseDelay;
-            orderStatusTimer = setTimeout(fetchActiveOrderStatus, delay);
-        }
-
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) {
-                if (orderStatusTimer) clearTimeout(orderStatusTimer);
-            } else {
-                authExpired = false;
-                fetchActiveOrderStatus();
-                if (currentView === 'checkout') buildTimeSlots();
-            }
-        });
-
-        setInterval(() => {
-            if (currentView === 'checkout' && !document.hidden) {
-                buildTimeSlots();
-            }
-        }, 60000);
-
-        async function fetchActiveOrderStatus() {
-            if (!tg.initData || document.hidden || authExpired) return;
-            try {
-                let res = await fetch(`${BACKEND_URL}/order_status`, {
-                    headers: {
-                        'X-Telegram-Init-Data': tg.initData
-                    }
-                });
-                if (res.status === 401) {
-                    authExpired = true;
-                    return;
-                }
-                if (!res.ok) throw new Error('HTTP ' + res.status);
-                let data = await res.json();
-                if (data.ok) {
-                    pollErrorCount = 0;
-                    activeOrderState = data.active_order;
-                    renderLiveOrderBanner();
-                    if (currentView === 'profile') renderActiveOrderInProfile();
-                }
-            } catch (e) {
-                pollErrorCount = Math.min(pollErrorCount + 1, 4);
-            }
-            scheduleNextOrderPoll();
-        }
-
-        function renderLiveOrderBanner() {
-            const box = document.getElementById('menu-live-order');
-            if (!activeOrderState) {
-                box.style.display = 'none';
-                syncFixedHeaderOffset();
-                return;
-            }
-            const safeItems = escapeHtml(activeOrderState.short_items);
-            const safeReady = escapeHtml(activeOrderState.ready_label);
-            box.style.display = 'block';
-            if (activeOrderState.status === 'ready') {
-                box.className = 'live-order-card ready';
-                box.innerHTML = `
-                    <span class="live-order-title">🎉 Ваш заказ готов. Ждем вас на стойке</span>
-                    <span class="live-order-sub">${safeItems} • Нажмите, чтобы открыть профиль</span>
-                `;
-            } else if (activeOrderState.status === 'scheduled') {
-                box.className = 'live-order-card';
-                box.innerHTML = `
-                    <span class="live-order-title">📅 Предзаказ принят (${safeReady})</span>
-                    <span class="live-order-sub">${safeItems} • Начнем готовить точно ко времени</span>
-                `;
-            } else {
-                box.className = 'live-order-card';
-                box.innerHTML = `
-                    <span class="live-order-title">⏳ Бариста готовит ваш заказ (${safeReady})</span>
-                    <span class="live-order-sub">${safeItems} • Статус обновится автоматически</span>
-                `;
-            }
-            syncFixedHeaderOffset();
-        }
-
-        // === РАСЧЕТ ЦЕНЫ И ЗАГОЛОВКА ПО КОНФИГУРАЦИИ ТОВАРА ===
-        function getAltMilkExtra(sizeStr) {
-            if (sizeStr.includes('200')) return 80;
-            if (sizeStr.includes('300')) return 100;
-            if (sizeStr.includes('400')) return 120;
-            return 0;
-        }
-
-        function buildItemFromConfig(cfg) {
-            if (!cfg || typeof cfg !== 'object') return null;
-            if (typeof cfg.prodId !== 'string') return null;
-            let p = products.find(item => item.id === cfg.prodId);
-            if (!p) return null;
-
-            let rawVarIdx = Number(cfg.varIdx);
-            let varIdx = (Number.isInteger(rawVarIdx) && rawVarIdx >= 0 && rawVarIdx < p.variants.length) ? rawVarIdx : 0;
-            let activeVar = p.variants[varIdx];
-            let isDrink = DRINK_CATEGORIES.includes(p.category);
-            let price = activeVar.price;
-
-            let safeMilk = (typeof cfg.milk === 'string' && MILK_LIST.includes(cfg.milk)) ? cfg.milk : 'Обычное';
-            let safeSyrup = (typeof cfg.syrup === 'string' && SYRUPS_LIST.includes(cfg.syrup)) ? cfg.syrup : 'Без сиропа';
-            let safeBumbleSyrup = (typeof cfg.bumbleSyrup === 'string' && ['С сиропом', 'Без сиропа'].includes(cfg.bumbleSyrup)) ? cfg.bumbleSyrup : 'С сиропом';
-            let safeTemp = (typeof cfg.temp === 'string' && ['Горячий', 'Со льдом', 'Без льда'].includes(cfg.temp)) ? cfg.temp : 'Со льдом';
-            let safeEgg = (typeof cfg.eggType === 'string' && EGG_CHOICES.includes(cfg.eggType)) ? cfg.eggType : 'Глазунья';
-            let rawSugar = Number(cfg.sugar);
-            let safeSugar = (Number.isInteger(rawSugar) && rawSugar >= 0 && rawSugar <= 3) ? rawSugar : 0;
-
-            if (HAS_ALT_MILK.includes(p.id) && safeMilk !== 'Обычное') {
-                price += getAltMilkExtra(activeVar.size);
-            }
-            if (PORRIDGE_IDS.includes(p.id) && safeMilk !== 'Обычное') {
-                price += PORRIDGE_ALT_MILK_PRICE;
-            }
-            if (HAS_SYRUP_LIST.includes(p.id) && safeSyrup !== 'Без сиропа') {
-                price += SYRUP_PRICE;
-            }
-
-            let mods = [];
-            if (activeVar.size) mods.push(activeVar.size);
-            if ((HAS_ALT_MILK.includes(p.id) || PORRIDGE_IDS.includes(p.id)) && safeMilk !== 'Обычное') {
-                mods.push(`молоко: ${safeMilk.toLowerCase()}`);
-            }
-            if (HAS_SYRUP_LIST.includes(p.id) && safeSyrup !== 'Без сиропа') {
-                mods.push(`сироп: ${safeSyrup.toLowerCase()}`);
-            }
-            if (HAS_BUMBLE_MODS.includes(p.id)) {
-                mods.push(safeBumbleSyrup.toLowerCase());
-                mods.push(safeTemp.toLowerCase());
-            }
-            if (HAS_CINNAMON.includes(p.id) && cfg.cinnamon === true) {
-                mods.push('+корица');
-            }
-            if (isDrink && safeSugar > 0) {
-                mods.push(`сахар: ${safeSugar}`);
-            }
-            if (HAS_EGG_CHOICE.includes(p.id)) {
-                mods.push(safeEgg.toLowerCase());
-            }
-
-            let cleanAddons = [];
-            if (Array.isArray(cfg.addons) && cfg.addons.length > 0) {
-                let allowed = getAddonsForProduct(p.id, p.category);
-                if (allowed) {
-                    allowed.forEach(a => {
-                        if (cfg.addons.includes(a.name)) {
-                            price += a.price;
-                            mods.push(`+${a.name.toLowerCase()}`);
-                            cleanAddons.push(a.name);
-                        }
-                    });
-                }
-            }
-
-            let fullTitle = mods.length > 0 ? `${p.title} (${mods.join(', ')})` : p.title;
-            return {
-                prodId: p.id,
-                title: fullTitle,
-                price: price,
-                isDrink: isDrink,
-                img: p.img,
-                config: {
-                    prodId: p.id,
-                    varIdx: varIdx,
-                    milk: safeMilk,
-                    syrup: safeSyrup,
-                    bumbleSyrup: safeBumbleSyrup,
-                    temp: safeTemp,
-                    cinnamon: cfg.cinnamon === true,
-                    sugar: safeSugar,
-                    eggType: HAS_EGG_CHOICE.includes(p.id) ? safeEgg : '',
-                    addons: cleanAddons
-                }
-            };
-        }
-
-        function calculateOrderPrepTime() {
-            let fastCount = 0;
-            let regCount = 0;
-            let foodCount = 0;
-
-            for (let key in cart) {
-                let item = cart[key];
-                if (item.isDrink) {
-                    if (FAST_DRINK_IDS.includes(item.prodId)) {
-                        fastCount += item.count;
-                    } else {
-                        regCount += item.count;
-                    }
-                } else {
-                    foodCount += item.count;
-                }
-            }
-
-            let fastMin = 0, fastLabel = '';
-            if (fastCount >= 1 && fastCount <= 2) { fastMin = 5; fastLabel = '3–5 мин'; }
-            else if (fastCount >= 3 && fastCount <= 4) { fastMin = 7; fastLabel = '5–7 мин'; }
-            else if (fastCount >= 5) { fastMin = 10; fastLabel = '10 мин'; }
-
-            let regMin = 0, regLabel = '';
-            if (regCount === 1) { regMin = 7; regLabel = '7 мин'; }
-            else if (regCount >= 2 && regCount <= 3) { regMin = 12; regLabel = '10–12 мин'; }
-            else if (regCount >= 4) { regMin = 20; regLabel = '15–20 мин'; }
-
-            let foodMin = 0, foodLabel = '';
-            if (foodCount === 1) { foodMin = 12; foodLabel = '12 мин'; }
-            else if (foodCount === 2) { foodMin = 17; foodLabel = '12–17 мин'; }
-            else if (foodCount >= 3) { foodMin = 20; foodLabel = '20 мин'; }
-
-            let maxMin = Math.max(fastMin, regMin, foodMin);
-            let finalLabel = '';
-            if (maxMin === foodMin && foodMin > 0) finalLabel = foodLabel;
-            else if (maxMin === regMin && regMin > 0) finalLabel = regLabel;
-            else finalLabel = fastLabel;
-
-            return {
-                prepMinutes: maxMin,
-                label: finalLabel,
-                hasFood: foodCount > 0
-            };
-        }
-
-        function buildTimeSlots() {
-            const rules = getScheduleRules();
-            const prep = calculateOrderPrepTime();
-            const select = document.getElementById('ready-time-select');
-            const hint = document.getElementById('prep-estimate-text');
-            const prevVal = select.value;
-            select.innerHTML = '';
-
-            if (rules.isCafeClosedForToday) {
-                hint.innerText = 'Кофейня уже закрыта (работаем до 21:00).';
-                select.innerHTML = `<option value="">Прием заказов завершен</option>`;
-                return false;
-            }
-
-            if (prep.hasFood && rules.isKitchenClosedForToday) {
-                hint.innerText = `Кухня работает до ${formatMinToHHMM(rules.kitchenClose)}. Удалите блюда кухни из корзины, чтобы заказать напитки.`;
-                select.innerHTML = `<option value="">Кухня уже закрыта</option>`;
-                return false;
-            }
-
-            let baseOpenMin = prep.hasFood ? Math.max(rules.drinksOpen, rules.kitchenOpen) : rules.drinksOpen;
-            let limitCloseMin = prep.hasFood ? rules.kitchenClose : rules.drinksClose;
-            
-            let effectiveStartMin = Math.max(rules.nowMin, baseOpenMin);
-            let earliestReadyMin = effectiveStartMin + prep.prepMinutes;
-
-            if (earliestReadyMin > limitCloseMin) {
-                hint.innerText = `До закрытия (${formatMinToHHMM(limitCloseMin)}) не успеем приготовить этот заказ (~${prep.label}).`;
-                select.innerHTML = `<option value="">Не успеем до закрытия</option>`;
-                return false;
-            }
-
-            let earliestTimeStr = formatMinToHHMM(earliestReadyMin);
-            hint.innerText = `Ориентировочное время готовности: ~${prep.label} после оплаты`;
-
-            if (rules.nowMin < baseOpenMin) {
-                select.innerHTML += `<option value="${earliestTimeStr}">К открытию (к ${earliestTimeStr})</option>`;
-            } else {
-                select.innerHTML += `<option value="${earliestTimeStr}">Как можно скорее (~${prep.label}, к ${earliestTimeStr})</option>`;
-            }
-
-            let firstGridSlot = Math.ceil((earliestReadyMin + 1) / 15) * 15;
-            for (let t = firstGridSlot; t <= limitCloseMin; t += 15) {
-                let timeStr = formatMinToHHMM(t);
-                select.innerHTML += `<option value="${timeStr}">${timeStr}</option>`;
-            }
-
-            if (prevVal && Array.from(select.options).some(opt => opt.value === prevVal)) {
-                select.value = prevVal;
-            }
-
-            return true;
-        }
-
-        function getProductCartCount(prodId) {
-            let sum = 0;
-            for (let key in cart) {
-                if (cart[key].prodId === prodId) sum += cart[key].count;
-            }
-            return sum;
-        }
-
-        function renderItems(category) {
-            updateScheduleBanner();
-            const rules = getScheduleRules();
-            const container = document.getElementById('items-container');
-            container.className = (menuViewMode === 'grid') ? 'items-grid' : 'items-list';
-            container.innerHTML = '';
-            
-            products.forEach(p => {
-                if (p.category === category) {
-                    let isDrink = DRINK_CATEGORIES.includes(p.category);
-                    let isKitchenBlocked = !isDrink && rules.isKitchenClosedForToday;
-                    let isStopped = stopList.has(p.id);
-                    let isDisabled = isKitchenBlocked || isStopped;
-
-                    let minPrice = p.variants[0].price;
-                    let priceLabel = p.variants.length > 1 ? `от ${minPrice} ₽` : `${minPrice} ₽`;
-                    let sizesHint = p.variants[0].size ? p.variants.map(v => v.size).join(' / ') : (p.desc || '');
-                    
-                    let inCartCount = getProductCartCount(p.id);
-                    let btnText = inCartCount > 0 ? `Выбрано: ${inCartCount}` : 'Выбрать';
-                    let btnClass = inCartCount > 0 ? 'in-cart' : '';
-
-                    if (isStopped) {
-                        btnText = 'Отсутствует';
-                        btnClass = 'disabled-btn';
-                    } else if (isKitchenBlocked) {
-                        btnText = `До ${formatMinToHHMM(rules.kitchenClose)}`;
-                        btnClass = 'disabled-btn';
-                    }
-
-                    if (menuViewMode === 'grid') {
-                        container.innerHTML += `
-                            <div class="grid-card ${isDisabled ? 'disabled-item' : ''}" onclick="openProductModal('${p.id}')">
-                                <div>
-                                    <img src="images/${p.id}.jpg" onerror="this.onerror=null; this.src='${p.img}';">
-                                    <span class="grid-card-title">${escapeHtml(p.title)}</span>
-                                    <span class="grid-card-desc">${escapeHtml(sizesHint)}</span>
-                                </div>
-                                <div>
-                                    <span class="grid-card-price">${priceLabel}</span>
-                                    <button class="grid-open-btn ${btnClass}">${btnText}</button>
-                                </div>
-                            </div>
-                        `;
-                    } else {
-                        container.innerHTML += `
-                            <div class="item ${isDisabled ? 'disabled-item' : ''}" onclick="openProductModal('${p.id}')">
-                                <img src="images/${p.id}.jpg" onerror="this.onerror=null; this.src='${p.img}';">
-                                <div class="item-info">
-                                    <span class="item-title">${escapeHtml(p.title)}</span>
-                                    <span class="item-desc">${escapeHtml(sizesHint)}</span>
-                                    <span class="item-price">${priceLabel}</span>
-                                </div>
-                                <button class="open-btn ${btnClass}">${btnText}</button>
-                            </div>
-                        `;
-                    }
-                }
-            });
-
-            requestAnimationFrame(() => {
-                updateCategoriesFade();
-                syncFixedHeaderOffset();
-            });
-        }
-
-        function filter(category, event) {
-            currentCategory = category;
-            document.querySelectorAll('.cat-btn').forEach(btn => btn.classList.remove('active'));
-            event.target.classList.add('active');
-            renderItems(category);
-            window.scrollTo(0, 0);
-        }
-
-        function openProductModal(prodId) {
-            let p = products.find(item => item.id === prodId);
-            if (!p) return;
-            if (stopList.has(p.id)) {
-                tg.showAlert(`«${p.title}» сейчас отсутствует.`);
-                return;
-            }
-
-            let isDrink = DRINK_CATEGORIES.includes(p.category);
-            let rules = getScheduleRules();
-
-            if (!isDrink && rules.isKitchenClosedForToday) {
-                tg.showAlert(`Кухня сегодня работала до ${formatMinToHHMM(rules.kitchenClose)}. Сейчас можно заказать только напитки.`);
-                return;
-            }
-
-            modalState = {
-                prodId: p.id,
-                varIdx: 0,
-                milk: 'Обычное',
-                syrup: 'Без сиропа',
-                bumbleSyrup: 'С сиропом',
-                temp: 'Со льдом',
-                cinnamon: false,
-                sugar: 0,
-                eggType: 'Глазунья',
-                addons: []
-            };
-            renderModalContent();
-            const card = document.querySelector('#product-modal .modal-card');
-            if (card) card.scrollTop = 0;
-            const catWrap = document.getElementById('categories-wrap');
-            if (catWrap) catWrap.style.visibility = 'hidden';
-            document.documentElement.classList.add('modal-open');
-            document.body.classList.add('modal-open');
-            document.getElementById('product-modal').classList.add('active');
-        }
-
-        function closeModal() {
-            document.getElementById('product-modal').classList.remove('active');
-            const catWrap = document.getElementById('categories-wrap');
-            if (catWrap) catWrap.style.visibility = '';
-            document.documentElement.classList.remove('modal-open');
-            document.body.classList.remove('modal-open');
-            modalState = null;
-        }
-
-        function closeModalOnBg(event) {
-            if (event.target.id === 'product-modal') closeModal();
-        }
-
-        function isCurrentModalInFavorites() {
-            if (!modalState) return false;
-            let built = buildItemFromConfig(modalState);
-            if (!built) return false;
-            return userFavorites.some(f => {
-                let b = buildItemFromConfig(f.config);
-                return b && b.title === built.title;
-            });
-        }
-
-        function toggleFavoriteFromModal() {
-            if (!modalState) return;
-            let built = buildItemFromConfig(modalState);
-            if (!built) return;
-
-            let idx = userFavorites.findIndex(f => {
-                let b = buildItemFromConfig(f.config);
-                return b && b.title === built.title;
-            });
-            if (idx >= 0) {
-                userFavorites.splice(idx, 1);
-            } else {
-                userFavorites.unshift({ config: built.config });
-            }
-            saveFavoritesData();
-            renderModalContent();
-        }
-
-        function toggleModalAddon(addonName) {
-            if (!modalState) return;
-            let idx = modalState.addons.indexOf(addonName);
-            if (idx >= 0) {
-                modalState.addons.splice(idx, 1);
-            } else {
-                modalState.addons.push(addonName);
-            }
-            renderModalContent();
-        }
-
-        function renderModalContent() {
-            let p = products.find(item => item.id === modalState.prodId);
-            let activeVar = p.variants[modalState.varIdx];
-            let isDrink = DRINK_CATEGORIES.includes(p.category);
-            let html = '';
-
-            html += `<img class="modal-img" src="images/${p.id}.jpg" onerror="this.onerror=null; this.src='${p.img}';">`;
-            html += `<h3 class="modal-title">${escapeHtml(p.title)}</h3>`;
-            if (isDrink && p.desc) html += `<div class="modal-desc">${escapeHtml(p.desc)}</div>`;
-
-            let compText = p.comp || 'Уточняйте у бариста';
-            let kbjuText = p.kbju || 'КБЖУ уточняется';
-            html += `
-                <div class="kbju-box">
-                    <strong>Состав:</strong> ${escapeHtml(compText)}<br>
-                    <strong>Пищевая ценность:</strong> ${escapeHtml(kbjuText)}
-                </div>
-            `;
-
-            if (p.variants.length > 1) {
-                let btns = p.variants.map((v, idx) => 
-                    `<button class="chip ${idx === modalState.varIdx ? 'active' : ''}" onclick="setModalVar(${idx})">${escapeHtml(v.size)} • ${v.price} ₽</button>`
-                ).join('');
-                html += `<div class="mod-section"><span class="mod-title">Объем</span><div class="chips">${btns}</div></div>`;
-            }
-
-            if (HAS_EGG_CHOICE.includes(p.id)) {
-                let btns = EGG_CHOICES.map(e => 
-                    `<button class="chip ${modalState.eggType === e ? 'active' : ''}" onclick="setModalProp('eggType', '${e}')">${e}</button>`
-                ).join('');
-                html += `<div class="mod-section"><span class="mod-title">Приготовление яиц (обязательно)</span><div class="chips">${btns}</div></div>`;
-            }
-
-            if (HAS_ALT_MILK.includes(p.id)) {
-                let extra = getAltMilkExtra(activeVar.size);
-                let btns = MILK_LIST.map(m => {
-                    let label = m === 'Обычное' ? m : `${m} (+${extra} ₽)`;
-                    return `<button class="chip ${modalState.milk === m ? 'active' : ''}" onclick="setModalProp('milk', '${m}')">${escapeHtml(label)}</button>`;
-                }).join('');
-                html += `<div class="mod-section"><span class="mod-title">Молоко</span><div class="chips">${btns}</div></div>`;
-            }
-
-            if (PORRIDGE_IDS.includes(p.id)) {
-                let btns = MILK_LIST.map(m => {
-                    let label = m === 'Обычное' ? m : `${m} (+${PORRIDGE_ALT_MILK_PRICE} ₽)`;
-                    return `<button class="chip ${modalState.milk === m ? 'active' : ''}" onclick="setModalProp('milk', '${m}')">${escapeHtml(label)}</button>`;
-                }).join('');
-                html += `<div class="mod-section"><span class="mod-title">Молоко (200 мл)</span><div class="chips">${btns}</div></div>`;
-            }
-
-            if (HAS_SYRUP_LIST.includes(p.id)) {
-                let opts = SYRUPS_LIST.map(s => {
-                    let label = s === 'Без сиропа' ? s : `${s} (+${SYRUP_PRICE} ₽)`;
-                    return `<option value="${escapeHtml(s)}" ${modalState.syrup === s ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-                }).join('');
-                html += `
-                    <div class="mod-section">
-                        <span class="mod-title">Сироп (можно выбрать один)</span>
-                        <select onchange="setModalProp('syrup', this.value)">${opts}</select>
-                    </div>
-                `;
-            }
-
-            if (HAS_BUMBLE_MODS.includes(p.id)) {
-                let sBtns = ['С сиропом', 'Без сиропа'].map(s => 
-                    `<button class="chip ${modalState.bumbleSyrup === s ? 'active' : ''}" onclick="setModalProp('bumbleSyrup', '${s}')">${s}</button>`
-                ).join('');
-                html += `<div class="mod-section"><span class="mod-title">Сироп</span><div class="chips">${sBtns}</div></div>`;
-
-                let tBtns = ['Горячий', 'Со льдом', 'Без льда'].map(t => 
-                    `<button class="chip ${modalState.temp === t ? 'active' : ''}" onclick="setModalProp('temp', '${t}')">${t}</button>`
-                ).join('');
-                html += `<div class="mod-section"><span class="mod-title">Температура</span><div class="chips">${tBtns}</div></div>`;
-            }
-
-            if (HAS_CINNAMON.includes(p.id)) {
-                html += `
-                    <div class="mod-row" onclick="setModalProp('cinnamon', !modalState.cinnamon)" style="cursor:pointer;">
-                        <div>
-                            <span class="mod-row-title">+ Корица</span>
-                            <span class="mod-row-sub">Бесплатно</span>
-                        </div>
-                        <button class="chip ${modalState.cinnamon ? 'active' : ''}">${modalState.cinnamon ? 'Добавлено ✓' : 'Добавить'}</button>
-                    </div>
-                `;
-            }
-
-            if (isDrink) {
-                html += `
-                    <div class="mod-row">
-                        <div>
-                            <span class="mod-row-title">Сахар</span>
-                            <span class="mod-row-sub">Бесплатно (макс. 3)</span>
-                        </div>
-                        <div class="controls">
-                            <button class="ctrl-btn" onclick="changeSugar(-1)">-</button>
-                            <span class="item-count">${modalState.sugar}</span>
-                            <button class="ctrl-btn plus" onclick="changeSugar(1)">+</button>
-                        </div>
-                    </div>
-                `;
-            }
-
-            let addonsList = getAddonsForProduct(p.id, p.category);
-            if (addonsList && addonsList.length > 0) {
-                let btns = addonsList.map(a => {
-                    let isSelected = modalState.addons.includes(a.name);
-                    return `<button class="chip ${isSelected ? 'active' : ''}" onclick="toggleModalAddon('${a.name}')">+ ${escapeHtml(a.name)} (+${a.price} ₽)</button>`;
-                }).join('');
-                html += `<div class="mod-section"><span class="mod-title">Дополнительно (можно несколько)</span><div class="chips">${btns}</div></div>`;
-            }
-
-            let built = buildItemFromConfig(modalState);
-            let isFav = isCurrentModalInFavorites();
-            html += `
-                <div class="modal-actions-row">
-                    <button class="fav-toggle-btn" onclick="toggleFavoriteFromModal()" title="В избранное">${isFav ? '❤️' : '🤍'}</button>
-                    <button class="add-modal-btn" onclick="addFromModal()">Добавить в корзину • ${built.price} ₽</button>
-                </div>
-            `;
-
-            document.getElementById('modal-body').innerHTML = html;
-        }
-
-        function setModalVar(idx) {
-            modalState.varIdx = idx;
-            renderModalContent();
-        }
-
-        function setModalProp(prop, val) {
-            modalState[prop] = val;
-            renderModalContent();
-        }
-
-        function changeSugar(delta) {
-            let next = modalState.sugar + delta;
-            if (next >= 0 && next <= 3) {
-                modalState.sugar = next;
-                renderModalContent();
-            }
-        }
-
-        function addBuiltItemToCart(built, countToAdd = 1, shouldSave = true) {
-            const n = Number(countToAdd);
-            if (!Number.isInteger(n) || n < 1) return;
-            let cartKey = `${built.prodId}_${built.title}`;
-            if (!cart[cartKey]) {
-                cart[cartKey] = {
-                    prodId: built.prodId,
-                    title: built.title,
-                    price: built.price,
-                    count: 0,
-                    isDrink: built.isDrink,
-                    config: built.config
-                };
-            }
-            cart[cartKey].count = Math.min(50, cart[cartKey].count + n);
-            if (shouldSave) saveCartData();
-        }
-
-        function addFromModal() {
-            let built = buildItemFromConfig(modalState);
-            if (!built) return;
-            addBuiltItemToCart(built, 1);
-
-            closeModal();
-            updateMainButton();
-            renderItems(currentCategory);
-        }
-
-        // === ФУНКЦИИ ЛИЧНОГО КАБИНЕТА ===
-        function openProfile() {
-            closeModal();
-            showScreen('profile');
-            renderProfileMain();
-            fetchActiveOrderStatus();
-        }
-
-        function openFavoritesPage() {
-            showScreen('profile-favs');
-            renderFavoritesList();
-        }
-
-        function openHistoryPage() {
-            showScreen('profile-history');
-            renderHistoryList();
-        }
-
-        function renderProfileMain() {
-            renderActiveOrderInProfile();
-            document.getElementById('favs-count-badge').innerText = userFavorites ? userFavorites.length : 0;
-            document.getElementById('hist-count-badge').innerText = userHistory ? userHistory.length : 0;
-        }
-
-        function renderActiveOrderInProfile() {
-            const box = document.getElementById('profile-active-order');
-            if (!activeOrderState) {
-                box.innerHTML = `<div class="empty-hint">Сейчас нет активных заказов в работе</div>`;
-                return;
-            }
-            const safeItems = escapeHtml(activeOrderState.short_items);
-            const safeReady = escapeHtml(activeOrderState.ready_label);
-            const safePaidTime = escapeHtml(activeOrderState.paid_time);
-            const safeSum = escapeHtml(activeOrderState.total_sum);
-
-            let badge = '⏳ Готовится на баре/кухне';
-            let cardClass = 'live-order-card';
-            if (activeOrderState.status === 'ready') {
-                badge = '🎉 ГОТОВ. Ждем вас на стойке';
-                cardClass = 'live-order-card ready';
-            } else if (activeOrderState.status === 'scheduled') {
-                badge = `📅 Предзаказ принят (${safeReady})`;
-            }
-            box.innerHTML = `
-                <div class="${cardClass}" style="cursor: default;">
-                    <span class="live-order-title">${badge}</span>
-                    <div style="font-size: 13px; margin: 6px 0;">${safeItems}</div>
-                    <span class="live-order-sub">Оплачено: ${safeSum} ₽ (в ${safePaidTime}) • Время: ${safeReady}</span>
-                </div>
-            `;
-        }
-
-        function renderFavoritesList() {
-            const favBox = document.getElementById('profile-favorites-list');
-            if (!userFavorites || userFavorites.length === 0) {
-                favBox.innerHTML = `<div class="empty-hint">Нажмите на сердечко 🤍 внутри карточки любого напитка или блюда, чтобы сохранить свой любимый вариант со всеми сиропами и молоком</div>`;
-            } else {
-                let favHtml = '';
-                userFavorites.forEach((fav, idx) => {
-                    let built = buildItemFromConfig(fav.config);
-                    if (!built) return;
-                    favHtml += `
-                        <div class="profile-card fav-card">
-                            <img src="images/${built.prodId}.jpg" onerror="this.onerror=null; this.src='${built.img}';">
-                            <div class="fav-card-content">
-                                <div class="profile-card-body">${escapeHtml(built.title)}</div>
-                                <div class="profile-card-actions">
-                                    <span style="font-weight: bold; font-size: 14px;">${built.price} ₽</span>
-                                    <div>
-                                        <button class="remove-small-btn" onclick="removeFavorite(${idx})">Удалить</button>
-                                        <button class="action-small-btn" onclick="addFavoriteToCart(${idx})">+ В корзину</button>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                });
-                favBox.innerHTML = favHtml || `<div class="empty-hint">Избранное пусто</div>`;
-            }
-        }
-
-        function renderHistoryList() {
-            const histBox = document.getElementById('profile-history-list');
-            if (!userHistory || userHistory.length === 0) {
-                histBox.innerHTML = `<div class="empty-hint">Здесь появится история ваших оплаченных заказов, чтобы их можно было повторить в один клик</div>`;
-            } else {
-                let histHtml = '';
-                userHistory.forEach((hOrder, idx) => {
-                    let lines = (hOrder.items || []).map(it => {
-                        let b = buildItemFromConfig(it.config);
-                        let t = b ? b.title : (it.title || 'Позиция');
-                        const cnt = Number(it.count);
-                        return `• ${escapeHtml(t)} × ${Number.isInteger(cnt) && cnt > 0 ? cnt : 1}`;
-                    }).join('<br>');
-
-                    histHtml += `
-                        <div class="profile-card">
-                            <div class="profile-card-header">
-                                <span>📅 ${escapeHtml(hOrder.date)}</span>
-                                <strong>${Number(hOrder.total) || 0} ₽</strong>
-                            </div>
-                            <div class="profile-card-body">${lines}</div>
-                            <div class="profile-card-actions" style="justify-content: flex-end;">
-                                <button class="action-small-btn" onclick="repeatOrderFromHistory(${idx})">🔄 Повторить заказ</button>
-                            </div>
-                        </div>
-                    `;
-                });
-                histBox.innerHTML = histHtml;
-            }
-        }
-
-        function removeFavorite(idx) {
-            userFavorites.splice(idx, 1);
-            saveFavoritesData();
-            renderFavoritesList();
-        }
-
-        function addFavoriteToCart(idx) {
-            let fav = userFavorites[idx];
-            if (!fav) return;
-            let built = buildItemFromConfig(fav.config);
-            if (!built) return;
-
-            if (stopList.has(built.prodId)) {
-                tg.showAlert(`«${built.title}» сейчас отсутствует.`);
-                return;
-            }
-
-            let rules = getScheduleRules();
-            if (!built.isDrink && rules.isKitchenClosedForToday) {
-                tg.showAlert(`Кухня сегодня работала до ${formatMinToHHMM(rules.kitchenClose)}. Эту позицию сейчас нельзя добавить в заказ.`);
-                return;
-            }
-
-            addBuiltItemToCart(built, 1);
-            updateMainButton();
-            renderItems(currentCategory);
-            tg.showAlert(`«${built.title}» добавлен в корзину.`);
-        }
-
-        function repeatOrderFromHistory(idx) {
-            let hOrder = userHistory[idx];
-            if (!hOrder || !Array.isArray(hOrder.items)) return;
-
-            let rules = getScheduleRules();
-            let addedCount = 0;
-            let skippedKitchen = false;
-            let skippedStop = false;
-
-            hOrder.items.forEach(it => {
-                const n = Number(it && it.count);
-                if (!Number.isInteger(n) || n < 1 || n > 50) return;
-                let built = buildItemFromConfig(it.config);
-                if (!built) return;
-                if (stopList.has(built.prodId)) {
-                    skippedStop = true;
-                    return;
-                }
-                if (!built.isDrink && rules.isKitchenClosedForToday) {
-                    skippedKitchen = true;
-                    return;
-                }
-                addBuiltItemToCart(built, n);
-                addedCount += n;
-            });
-
-            if (addedCount === 0) {
-                if (skippedStop) {
-                    tg.showAlert('Позиции из этого заказа сейчас отсутствуют.');
-                } else if (skippedKitchen) {
-                    tg.showAlert(`Кухня работает до ${formatMinToHHMM(rules.kitchenClose)}, поэтому блюда из этого заказа сейчас недоступны.`);
-                }
-                return;
-            }
-
-            if (skippedStop || skippedKitchen) {
-                tg.showAlert('Доступные позиции добавлены в корзину. Часть позиций пропущена (стоп-лист или часы работы кухни).');
-            }
-
-            showScreen('checkout');
-            renderCheckoutCart();
-            buildTimeSlots();
-        }
-
-        function recordPaidOrderToHistory(serverTotalSum) {
-            const st = getSaratovTime();
-            const d = st.dateObj;
-            const dateStr = `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')} в ${formatMinToHHMM(st.totalMinutes)}`;
-            
-            let localTotal = 0;
-            let savedItems = [];
-            for (let key in cart) {
-                let item = cart[key];
-                localTotal += item.price * item.count;
-                savedItems.push({
-                    count: item.count,
-                    config: item.config
-                });
-            }
-
-            const finalTotal = (typeof serverTotalSum === 'number' && Number.isFinite(serverTotalSum)) ? serverTotalSum : localTotal;
-
-            userHistory.unshift({
-                date: dateStr,
-                total: finalTotal,
-                items: savedItems
-            });
-            saveHistoryData();
-        }
-
-        function changeCartItemByIdx(idx, delta) {
-            let key = cartKeysList[idx];
-            if (!key || !cart[key]) return;
-            if (delta > 0 && cart[key].count >= 50) {
-                if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('warning');
-                return;
-            }
-            cart[key].count = Math.min(50, cart[key].count + delta);
-            if (cart[key].count <= 0) delete cart[key];
-            saveCartData();
-            
-            renderCheckoutCart();
-            buildTimeSlots();
-            updateMainButton();
-            renderItems(currentCategory);
-        }
-
-        function renderCheckoutCart() {
-            cartKeysList = Object.keys(cart);
-            let cartHtml = '';
-            let total = 0;
-            cartKeysList.forEach((key, idx) => {
-                let item = cart[key];
-                let sum = item.price * item.count;
-                total += sum;
-                let stopBadge = stopList.has(item.prodId)
-                    ? `<br><span class="cart-stop-warn">⚠️ Отсутствует — удалите из корзины</span>`
-                    : '';
-                cartHtml += `
-                    <div class="cart-item">
-                        <div class="cart-item-info">
-                            <span class="cart-item-title">${escapeHtml(item.title)}</span>
-                            <span class="cart-item-price">${item.price} ₽ × ${item.count} = ${sum} ₽</span>
-                            ${stopBadge}
-                        </div>
-                        <div class="controls">
-                            <button class="ctrl-btn" onclick="changeCartItemByIdx(${idx}, -1)">-</button>
-                            <span class="item-count">${item.count}</span>
-                            <button class="ctrl-btn plus" onclick="changeCartItemByIdx(${idx}, 1)">+</button>
-                        </div>
-                    </div>
-                `;
-            });
-            cartHtml += `<p style="font-size: 18px; margin-top: 15px;"><strong>Итого: ${total} ₽</strong></p>`;
-            document.getElementById('cart-list').innerHTML = cartHtml;
-        }
-
-        function updateMainButton() {
-            let total = 0;
-            let count = 0;
-            for (let key in cart) {
-                total += cart[key].price * cart[key].count;
-                count += cart[key].count;
-            }
-
-            if (total > 0) {
-                let prep = calculateOrderPrepTime();
-                if (currentView === 'checkout') {
-                    tg.MainButton.setText(`Оплатить • ${total} ₽`);
-                } else {
-                    tg.MainButton.setText(`Корзина (${count}) • ~${prep.label} • ${total} ₽`);
-                }
-                tg.MainButton.show();
-            } else {
-                tg.MainButton.hide();
-                if (currentView === 'checkout') backToMenu();
-            }
-        }
-
-        function backToMenu() {
-            showScreen('menu');
-            fetchStopList();
-            renderItems(currentCategory);
-        }
-
-        async function processOrderPayment() {
-            if (isSubmittingOrder) return;
-
-            const statusBox = document.getElementById('debug-status');
-            statusBox.innerText = '';
-
-            for (let key in cart) {
-                if (stopList.has(cart[key].prodId)) {
-                    statusBox.innerText = `❌ Позиция «${cart[key].title}» сейчас отсутствует. Удалите её из корзины.`;
-                    return;
-                }
-            }
-
-            buildTimeSlots();
-            const targetHHMM = document.getElementById('ready-time-select').value;
-            if (!targetHHMM) {
-                tg.showAlert('В данный момент невозможно оформить этот заказ (проверьте часы работы кухни и кофейни).');
-                return;
-            }
-
-            let orderData = {
-                items: cart,
-                target_hhmm: targetHHMM
-            };
-
-            isSubmittingOrder = true;
-            tg.MainButton.disable();
-            tg.MainButton.showProgress();
-
-            try {
-                let response = await fetch(`${BACKEND_URL}/create_order`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'X-Telegram-Init-Data': tg.initData || ''
-                    },
-                    body: JSON.stringify(orderData)
-                });
-                let resData = await response.json();
-                tg.MainButton.hideProgress();
-                tg.MainButton.enable();
-                isSubmittingOrder = false;
-
-                if (resData.ok && resData.invoice_link) {
-                    tg.openInvoice(resData.invoice_link, function(status) {
-                        if (status === 'paid') {
-                            recordPaidOrderToHistory(resData.total_sum);
-                            cart = {};
-                            saveCartData();
-                            tg.close();
-                        } else if (status === 'pending') {
-                            cart = {};
-                            saveCartData();
-                            tg.showAlert('Платёж обрабатывается банком. Как только оплата пройдёт, бот пришлёт чек в чат.', () => {
-                                tg.close();
-                            });
-                        }
-                    });
-                } else {
-                    statusBox.innerText = '❌ ' + (resData.error || 'Неизвестная ошибка');
-                    buildTimeSlots();
-                }
-            } catch (err) {
-                tg.MainButton.hideProgress();
-                tg.MainButton.enable();
-                isSubmittingOrder = false;
-                statusBox.innerText = `❌ Нет связи с сервером оплаты.\nДетали: ${err.message}`;
-            }
-        }
-
-        tg.MainButton.onClick(() => {
-            if (currentView !== 'checkout') {
-                closeModal();
-                showScreen('checkout');
-                fetchStopList();
-                renderCheckoutCart();
-                buildTimeSlots();
-            } else {
-                processOrderPayment();
-            }
-        });
-
-        initWinterSnowflakes();
-        loadStorageData();
-        initCategoriesScrollFade();
-        renderItems('seasonal');
-        updateMainButton();
-        fetchStopList();
-        fetchActiveOrderStatus();
-    </script>
+        const response=await api('/create_order',{method:'POST',auth:true,body:attempt.request,timeout:20000});const o=normalizeOrder(response.order);if(!o)throw new ApiError('Некорректный ответ оплаты.');attemptState=o;attempt.order_key=o.order_key;saveAttempt();
+        if(o.payment_confirmed){recordPaidOrder(o);return;}
+        if(o.status==='payment_processing'){processingOrder=o;debug('Банк обрабатывает платёж. Повторная оплата недоступна.');return;}
+        if(o.status==='payment_review'){debug('Платёж требует проверки. Свяжитесь с администратором.');return;}
+        if(o.status==='expired'){attempt=null;attemptState=null;saveAttempt();debug('Счёт истёк. Нажмите «Оплатить» ещё раз.');return;}
+        const link=o.invoice_link||response.invoice_link;if(o.total_sum!==attempt.request.expected_total||!invoiceUrlValid(link))throw new ApiError('Не удалось проверить счёт. Не оплачивайте его.');
+        if(!tg||typeof tg.openInvoice!=='function'){debug('Эта версия Telegram не поддерживает оплату. Обновите Telegram.');return;}
+        invoiceOpen=true;invoiceOperation=attempt.operation_id;const invoiceOp=invoiceOperation;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();
+        try{tg.openInvoice(link,status=>{void invoiceResult(status,invoiceOp);});if(invoiceOpen)invoiceWatchdog=setTimeout(()=>{finishInvoiceUI();void fetchStatus();debug('Проверяем состояние счёта. Не оплачивайте повторно до проверки.');},120000);}catch(_){invoiceOpen=false;invoiceOperation=null;throw new ApiError('Не удалось открыть форму оплаты. Повторите с тем же счётом.');}
+    }catch(e){if(e.code==='catalog_changed'){attempt=null;attemptState=null;saveAttempt();await loadMenu();debug('Меню обновилось. Проверьте корзину перед оплатой.');}else if(e.status===400&&!attemptState){attempt=null;saveAttempt();debug(e.message);}else{debug(e.message||'Ошибка оплаты. Корзина сохранена.');if(e.code==='payment_processing')void fetchStatus();}}
+    finally{isSubmitting=false;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();scheduleStatus();}
+}
+function mainClick(){if(isSubmitting||invoiceOpen)return;if(currentView!=='checkout'){if(!cart.size)return;closeModal();showScreen('checkout');void fetchStopList();}else void processOrderPayment();}
+
+// === СНЕЖИНКИ И ЗАПУСК ===
+function renderSnowflakes(id,items){const n=clear($(id));items.forEach((s,i)=>{const [top,left,size,opacity,rot,drift]=s;const depth=Math.min(1,Math.max(.2,opacity/.44));const duration=(22-depth*8+i%4*1.5).toFixed(1),delay=(-((i*3.7+top*.25)%Number(duration))).toFixed(1);const f=el('span','snowflake');f.style.top=top+'%';f.style.left=left+'%';f.style.width=size+'px';f.style.height=size+'px';f.style.setProperty('--snow-opacity',opacity);f.style.setProperty('--snow-rot',rot+'deg');f.style.setProperty('--snow-drift',drift+'px');f.style.animationDuration=duration+'s';f.style.animationDelay=delay+'s';f.innerHTML=SNOWFLAKE_SVG;n.append(f);});}
+function initSnow(){renderSnowflakes('global-snow-layer',[[4,10,13,.22,12,9],[8,84,19,.42,28,-14],[12,48,11,.16,45,6],[16,16,18,.36,8,12],[20,76,14,.24,33,-9],[24,32,21,.44,19,15],[28,89,12,.18,52,-7],[32,9,15,.26,24,10],[36,61,20,.38,10,-13],[40,26,12,.17,41,7],[44,81,16,.30,16,-11],[48,46,13,.21,37,8]]);renderSnowflakes('modal-snow-layer',[[6,14,16,.34,15,10],[12,82,12,.20,38,-8],[18,22,11,.16,24,6],[24,78,19,.40,9,-12],[30,12,14,.25,47,9],[36,68,13,.22,31,-8],[42,36,17,.35,18,11]]);}
+function bindUI(){
+    $('fatal-retry').addEventListener('click',()=>location.reload());$('view-toggle-btn').addEventListener('click',()=>{menuViewMode=menuViewMode==='grid'?'list':'grid';saveLocal('view_mode',menuViewMode);syncViewToggle();renderCurrent();});$('profile-btn').addEventListener('click',openProfile);$('menu-live-order').addEventListener('click',openProfile);
+    for(const b of document.querySelectorAll('.cat-btn'))b.addEventListener('click',()=>{currentCategory=b.dataset.category;for(const x of document.querySelectorAll('.cat-btn'))x.classList.toggle('active',x===b);renderItems();window.scrollTo(0,0);});
+    $('profile-back').addEventListener('click',backToMenu);$('checkout-back').addEventListener('click',backToMenu);$('favs-back').addEventListener('click',openProfile);$('history-back').addEventListener('click',openProfile);$('favs-btn').addEventListener('click',()=>showScreen('profile-favs'));$('history-btn').addEventListener('click',()=>showScreen('profile-history'));
+    $('tips-btn').addEventListener('click',()=>openExternal(TIPS_URL));$('yandex-btn').addEventListener('click',()=>openExternal(YANDEX_REVIEWS_URL));$('twogis-btn').addEventListener('click',()=>openExternal(TWOGIS_REVIEWS_URL));$('modal-close').addEventListener('click',closeModal);$('product-modal').addEventListener('click',e=>{if(e.target===$('product-modal'))closeModal();});$('fallback-main').addEventListener('click',mainClick);$('ready-time-select').addEventListener('change',()=>{requestedSlot=$('ready-time-select').value;updateMainButton();});$('categories-bar').addEventListener('scroll',updateCategoriesFade,{passive:true});window.addEventListener('resize',syncHeader,{passive:true});if(typeof ResizeObserver==='function')new ResizeObserver(syncHeader).observe($('fixed-top-header'));
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){stopTimers();return;}if(critical)return;void resume();});window.addEventListener('online',()=>{if(!critical)void resume();});window.addEventListener('offline',()=>{stopFresh=false;notice('Нет интернета. Корзина сохранена.');updateMainButton();});
+    window.addEventListener('error',e=>{if(e.target instanceof HTMLImageElement)return;if(e instanceof ErrorEvent){saveCart();showFatal('Произошла ошибка приложения. Закройте меню и откройте его заново. Корзина сохранена.');}});
+    window.addEventListener('unhandledrejection',()=>{saveCart();showFatal('Произошла ошибка приложения. Откройте меню заново. Корзина сохранена.');});
+    setInterval(()=>{if(!document.hidden&&!critical){updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();updateMainButton();}},60000);
+}
+async function resume(){stopTimers();if(authExpired){notice('Сессия истекла. Откройте меню заново.');return;}await Promise.all([loadMenu(),fetchStopList()]);if(!sessionToken)await authorize();if(sessionToken)await fetchStatus();scheduleStop();scheduleMenu();scheduleStatus();updateMainButton();}
+async function init(){bindUI();initSnow();syncViewToggle();loadCachedMenu();if(catalog)renderCurrent();
+    if(!tg||typeof tg.ready!=='function'){showFatal('Не удалось загрузить Telegram SDK. Проверьте интернет и откройте меню через Telegram.');return;}
+    tgCall(()=>tg.ready());tgCall(()=>tg.expand());if(typeof tg.requestFullscreen==='function')tgCall(()=>tg.requestFullscreen());if(tg.MainButton&&typeof tg.MainButton.onClick==='function')tgCall(()=>tg.MainButton.onClick(mainClick));showRecovered();
+    await Promise.all([loadMenu(),authorize(),fetchStopList()]);if(user&&catalog&&!storageLoaded)loadStorageData();if(!catalog)notice('Меню недоступно. Попробуйте открыть его снова после восстановления сервера.');if(sessionToken)await fetchStatus();renderCurrent();scheduleStop();scheduleMenu();scheduleStatus();requestAnimationFrame(syncHeader);
+}
+init().catch(()=>showFatal('Не удалось запустить меню. Закройте его и откройте заново через Telegram.'));
+})();
+</script>
 </body>
 </html>
