@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-A7uMbeWedZSSWA3P+MSN14qIPJ2GK+Roa6P3fq/PwTg='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'sha256-2cNDuneAo7St+/3J6lY6WQSmIxAFUSDd6HFf7byKL/I='; style-src 'unsafe-inline'; img-src 'self' https://images.unsplash.com data:; connect-src https://calido-menu-production.up.railway.app https://telegram.org; base-uri 'none'; form-action 'none'; object-src 'none'; font-src 'self';">
 <title>Calido Coffee</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
@@ -182,14 +182,16 @@ const SNOWFLAKE_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 const $=id=>document.getElementById(id);
 const tg=window.Telegram && window.Telegram.WebApp;
 let sessionToken='',user=null,authExpired=false,authPromise=null,storageLoaded=false;
-let catalog=null,catalogVersion='',products=new Map(),catalogFresh=false,ordersEnabled=false,menuPromise=null,stopPromise=null;
+let authRetryToken='',authRetryAt=0,authFailures=0;
+let catalog=null,catalogVersion='',products=new Map(),catalogFresh=false,ordersEnabled=false;
 let serverClock=null,stopList=new Set(),stopFresh=false,stopUpdated=0;
 let cart=new Map(),userFavorites=[],userHistory=[],favoritesRevision=0,historyRevision=0,cloudQueue=Promise.resolve();
 let attempt=null,attemptState=null,processingOrder=null,activeOrder=null,activeStatusFresh=false;
 const receivedConfirmed=new Set(),receivedPending=new Set();
 let currentView='menu',currentCategory='seasonal',menuViewMode='grid',modalState=null,requestedSlot='asap';
 let isSubmitting=false,invoiceOpen=false,invoiceWatchdog=null,invoiceOperation=null,closeAfterPayment=false;
-let statusTimer=null,stopTimer=null,menuTimer=null,statusPromise=null,pollErrors=0;
+let statusTimer=null,statusPromise=null,pollErrors=0,syncTail=Promise.resolve(),cyclePromise=null;
+let nextStop=0,nextStatus=0,nextSync=0,paymentErrors=0;
 let critical=false;
 const bytes=s=>new Blob([s]).size;
 const int=(x,min,max)=>Number.isInteger(x)&&x>=min&&x<=max;
@@ -225,7 +227,19 @@ function debug(message){$('debug-status').textContent=message||'';}
 function showFatal(message){critical=true;$('fatal-text').textContent=message;$('fatal').hidden=false;tgCall(()=>tg.MainButton.hide());$('fallback-main').hidden=true;stopTimers();}
 function showRecovered(){critical=false;$('fatal').hidden=true;}
 // All untrusted strings go through textContent. The only innerHTML uses are fixed SVG constants above.
-function imageFor(p,cls=''){const n=el('img',cls);n.alt=p.title||'';n.loading=cls==='modal-img'?'eager':'lazy';let fallback='';try{const u=new URL(p.img);if(u.protocol==='https:'&&u.hostname==='images.unsplash.com')fallback=u.href;}catch(_){}n.addEventListener('error',()=>{if(fallback&&n.src!==fallback)n.src=fallback;else n.removeAttribute('src');},{once:true});n.src='images/'+encodeURIComponent(p.id||p.prodId)+'.jpg';return n;}
+// Individual content hashes can be inserted by optimize_images.py; legacy JPEGs still work.
+const IMAGE_VERSIONS={}; // CALIDO_IMAGE_VERSIONS
+const missingImages=new Set();
+const imagePlaceholder='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 220"><rect width="300" height="220" fill="#e9dfd7"/><g fill="none" stroke="#795548" stroke-width="5" stroke-linecap="round"><path d="M90 64h99v53a35 35 0 0 1-35 35h-29a35 35 0 0 1-35-35zM189 76h20a18 18 0 0 1 0 36h-20M82 164h120M124 45q-12-13 0-25M153 45q-12-13 0-25"/></g><text x="150" y="195" font-family="sans-serif" font-size="16" fill="#795548" text-anchor="middle">Calido Coffee</text></svg>');
+function imageFor(p,cls='',priority=false){
+    const n=el('img',cls);n.alt=p.title||'';n.loading=cls==='modal-img'||priority?'eager':'lazy';n.decoding='async';if(priority)n.fetchPriority='high';
+    const id=p.id||p.prodId,root='images/'+encodeURIComponent(id),version=IMAGE_VERSIONS[id],suffix=version?'?v='+encodeURIComponent(version):'';
+    let fallback='';try{const u=new URL(p.img);if(u.protocol==='https:'&&u.hostname==='images.unsplash.com')fallback=u.href;}catch(_){}
+    const candidates=[root+'.webp'+suffix,root+'.jpg',fallback].filter(Boolean);let index=0,chosen='';
+    function next(){while(index<candidates.length&&missingImages.has(candidates[index]))index++;chosen=index<candidates.length?candidates[index++]:imagePlaceholder;n.src=chosen;}
+    n.addEventListener('error',()=>{if(chosen===imagePlaceholder){n.removeAttribute('src');return;} // a transient offline error must not blacklist the file
+        if(navigator.onLine&&missingImages.size<500)missingImages.add(chosen);next();});next();return n;
+}
 function readLocal(key,max=MAX_LOCAL_BYTES){try{const s=localStorage.getItem(key);if(!s||bytes(s)>max)return null;return JSON.parse(s);}catch(_){return null;}}
 function writeLocal(key,value,max=MAX_LOCAL_BYTES){try{const s=JSON.stringify(value);if(bytes(s)<=max)localStorage.setItem(key,s);}catch(_){} }
 function removeLocal(key){try{localStorage.removeItem(key);}catch(_){} }
@@ -262,7 +276,8 @@ async function api(path,{method='GET',body,auth=false,init=false,timeout=5000}={
 async function authorize(){
     if(sessionToken&&!authExpired)return true;if(authExpired)return false;if(authPromise)return authPromise;
     if(!tg||!tg.initData){notice('Откройте меню через Telegram, чтобы оформить заказ.');return false;}
-    authPromise=(async()=>{try{const d=await api('/session',{method:'POST',init:true,timeout:10000});if(!str(d.token,100)||!safeOp(d.token)||!plain(d.user)||!int(d.user.id,1,Number.MAX_SAFE_INTEGER))throw new ApiError('Некорректная сессия.');sessionToken=d.token;user=d.user;authExpired=false;$('greeting').textContent='Привет, '+(user.first_name||'Гость')+'! 👋';$('profile-user-title').textContent='Кабинет • '+(user.first_name||'Гость');if(!storageLoaded&&catalog)loadStorageData();return true;}catch(e){if(e.status===401){markExpired();}else notice('Не удалось авторизоваться. Откройте меню через Telegram или повторите после восстановления связи.');return false;}finally{authPromise=null;updateMainButton();}})();return authPromise;
+    if(!authRetryToken){const a=new Uint8Array(32);crypto.getRandomValues(a);authRetryToken=Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');}
+    authPromise=(async()=>{try{const d=await api('/session',{method:'POST',init:true,body:{retry_token:authRetryToken},timeout:10000});if(!str(d.token,100)||!safeOp(d.token)||!plain(d.user)||!int(d.user.id,1,Number.MAX_SAFE_INTEGER))throw new ApiError('Некорректная сессия.');if(d.token!==authRetryToken)throw new ApiError('Сервер авторизации ещё не обновлён.',503,'version');sessionToken=d.token;user=d.user;authExpired=false;authRetryAt=0;authFailures=0;$('greeting').textContent='Привет, '+(user.first_name||'Гость')+'! 👋';$('profile-user-title').textContent='Кабинет • '+(user.first_name||'Гость');if(!storageLoaded&&catalog)loadStorageData();return true;}catch(e){if(e.status===401){markExpired();}else {const delays=[2000,5000,10000,20000,30000,60000];authRetryAt=performance.now()+Math.max(e.status===429?15000:0,delays[Math.min(authFailures++,5)]);notice('Восстанавливаем подключение. Корзина сохранена.');}return false;}finally{authPromise=null;updateMainButton();}})();return authPromise;
 }
 
 // === КАТАЛОГ И МОДИФИКАТОРЫ. Проверка структуры до использования ===
@@ -280,7 +295,7 @@ function validateCatalog(c){
 }
 function applyCatalog(c,version){if(!validateCatalog(c)||!str(version,64)||!/^[a-f0-9]{64}$/.test(version))throw new ApiError('Не удалось проверить каталог.');catalog=c;catalogVersion=version;products=new Map(c.products.map(p=>[p.id,p]));}
 function loadCachedMenu(){const cached=readLocal(CACHE_KEY,MAX_MENU_BYTES);try{if(cached&&plain(cached)){applyCatalog(cached.catalog,cached.version);return true;}}catch(_){}return false;}
-async function loadMenu(){if(menuPromise)return menuPromise;menuPromise=(async()=>{try{const d=await api('/menu',{timeout:10000});const oldVersion=catalogVersion;applyCatalog(d.catalog,d.catalog_version);ordersEnabled=d.orders_enabled===true;catalogFresh=true;writeLocal(CACHE_KEY,{catalog,version:catalogVersion},MAX_MENU_BYTES);if(user&&!storageLoaded)loadStorageData();if(oldVersion&&oldVersion!==catalogVersion){closeModal();rebuildCart(true);notice('Меню обновлено. Проверьте стоимость и состав корзины.');}else if(!authExpired&&stopFresh)notice(ordersEnabled?'':'Приём новых заказов временно приостановлен.');renderCurrent();return true;}catch(e){catalogFresh=false;if(!catalog)loadCachedMenu();notice('Не удалось обновить меню. Доступен просмотр сохранённого каталога. Оплата временно недоступна.');renderCurrent();return false;}finally{menuPromise=null;updateMainButton();}})();return menuPromise;}
+async function loadMenu(){return syncOnce(false,false);}
 function configDefault(p){return {prodId:p.id,varIdx:0,milk:'Обычное',syrup:'Без сиропа',bumbleSyrup:'С сиропом',temp:'Со льдом',cinnamon:false,sugar:0,eggType:p.egg?'Глазунья':'',addons:[]};}
 function altMilkPrice(p,size){return p.porridge?catalog.porridge_milk_price:(catalog.alt_milk_prices[size]||0);}
 function buildItemFromConfig(raw){
@@ -338,7 +353,7 @@ function getScheduleRules(){if(!catalog)return null;const t=getSaratovTime(),r=c
 function calculatePrep(){if(!catalog)return {minutes:0,label:'',hasFood:false};let fast=0,reg=0,food=0;for(const i of cart.values()){if(!i.isDrink)food+=i.count;else if(products.get(i.prodId)?.fast)fast+=i.count;else reg+=i.count;}const duration=(type,n)=>n?((catalog.prep[type].find(x=>n<=x[0])||catalog.prep[type][catalog.prep[type].length-1])[1]):0;const m=Math.max(5,duration('fast',fast),duration('regular',reg),duration('food',food));let label=m+' мин';if(m===5)label='3–5 мин';else if(m===12&&reg>=2&&food===0)label='10–12 мин';else if(m===17)label='12–17 мин';else if(m===20&&reg>=4&&food===0)label='15–20 мин';return {minutes:m,label,hasFood:food>0};}
 function updateScheduleBanner(){const n=clear($('schedule-info')),r=getScheduleRules();n.className='schedule-banner';if(!r){n.textContent='Загружаем расписание…';return;}const d=formatMinToHHMM(r.drinks_open),dc=formatMinToHHMM(r.drinks_close),k=formatMinToHHMM(r.kitchen_open),kc=formatMinToHHMM(r.kitchen_close);if(r.isCafeClosed){n.classList.add('closed-alert');add(n,document.createTextNode('🌙 '),el('strong','','Кофейня закрыта до '+d));}else if(r.isKitchenClosed)add(n,document.createTextNode('☕️ Напитки до '+dc+'  |  🍳 '),el('strong','','Кухня работает до '+kc),document.createTextNode(' (сегодня прием заказов по кухне завершен)'));else add(n,document.createTextNode('☕️ Напитки: '+d+'–'+dc+'  |  🍳 '),el('strong','','Кухня работает с '+k+' до '+kc));}
 function buildTimeSlots(){const s=$('ready-time-select'),hint=$('prep-estimate-text'),prev=requestedSlot,r=getScheduleRules(),p=calculatePrep();clear(s);function unavailable(text,label){hint.textContent=text;const o=el('option','',label);o.value='';s.append(o);return false;}if(!r||!cart.size)return unavailable('Добавьте товары в корзину.','Нет доступного времени');if(r.isCafeClosed)return unavailable('Кофейня уже закрыта (работаем до '+formatMinToHHMM(r.drinks_close)+').','Прием заказов завершен');if(p.hasFood&&r.isKitchenClosed)return unavailable('Кухня работает до '+formatMinToHHMM(r.kitchen_close)+'. Удалите блюда кухни из корзины.','Кухня уже закрыта');const open=p.hasFood?Math.max(r.drinks_open,r.kitchen_open):r.drinks_open,close=p.hasFood?r.kitchen_close:r.drinks_close,earliest=Math.max(r.nowMin,open)+p.minutes;if(earliest>close)return unavailable('До закрытия ('+formatMinToHHMM(close)+') не успеем приготовить заказ.','Не успеем до закрытия');const es=formatMinToHHMM(earliest);hint.textContent='Ориентировочное время готовности: ~'+p.label+' после оплаты';const a=el('option','',r.nowMin<open?'К открытию (к '+es+')':'Как можно скорее (~'+p.label+', к '+es+')');a.value='asap';a.dataset.hhmm=es;s.append(a);for(let t=Math.ceil((earliest+1)/15)*15;t<=close;t+=15){const x=formatMinToHHMM(t),o=el('option','',x);o.value=x;o.dataset.hhmm=x;s.append(o);}if([...s.options].some(o=>o.value===prev))s.value=prev;else if(prev!=='asap'){const invalid=el('option','','Выбранное время недоступно — выберите другое');invalid.value='';invalid.disabled=true;s.prepend(invalid);s.value='';return false;}return true;}
-async function fetchStopList(){if(stopPromise)return stopPromise;stopPromise=(async()=>{try{const d=await api('/stoplist',{timeout:5000});if(!Array.isArray(d.stoplist)||d.stoplist.length>1000||!d.stoplist.every(safeId))throw new ApiError('Некорректный стоп-лист.');const next=new Set(d.stoplist);const changed=next.size!==stopList.size||[...next].some(x=>!stopList.has(x));stopList=next;stopFresh=true;stopUpdated=performance.now();ordersEnabled=d.orders_enabled===true;if(changed){if(modalState&&stopList.has(modalState.prodId)){closeModal();alertUser('Эта позиция сейчас отсутствует.');}renderCurrent();}else{updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();}if(catalogFresh&&!authExpired)notice(ordersEnabled?'':'Приём новых заказов временно приостановлен.');return true;}catch(_){stopFresh=false;notice('Не удалось проверить наличие товаров. Оплата временно недоступна.');return false;}finally{stopPromise=null;updateMainButton();}})();return stopPromise;}
+async function fetchStopList(){return syncOnce(true,false);}
 function productBlocked(p){const r=getScheduleRules();return stopList.has(p.id)||(!p.is_drink&&r&&r.isKitchenClosed);}
 function canAdd(p){if(!user||!storageLoaded){alertUser('Откройте меню через Telegram, чтобы сохранить корзину.');return false;}if(stopList.has(p.id)){alertUser('«'+p.title+'» сейчас отсутствует.');return false;}const r=getScheduleRules();if(!p.is_drink&&r&&r.isKitchenClosed){alertUser('Кухня сегодня работала до '+formatMinToHHMM(r.kitchen_close)+'. Сейчас доступны только напитки.');return false;}return true;}
 
@@ -346,10 +361,10 @@ function canAdd(p){if(!user||!storageLoaded){alertUser('Откройте мен�
 function updateCategoriesFade(){const w=$('categories-wrap'),b=$('categories-bar');w.classList.toggle('can-scroll-left',b.scrollLeft>2);w.classList.toggle('can-scroll-right',b.scrollWidth-b.clientWidth-b.scrollLeft>2);}
 function syncHeader(){const h=$('fixed-top-header').getBoundingClientRect().height;if(h>0)document.documentElement.style.setProperty('--sticky-header-height',Math.ceil(h)+'px');updateCategoriesFade();}
 function syncViewToggle(){const b=$('view-toggle-btn');b.innerHTML=menuViewMode==='grid'?LIST_ICON_SVG:GRID_ICON_SVG;b.title=menuViewMode==='grid'?'Переключить на список':'Переключить на сетку (2 в ряд)';}
-function showScreen(id){if(id==='checkout'&&currentView!=='checkout')requestedSlot='asap';for(const x of ['menu','profile','profile-favs','profile-history','checkout'])$(x).style.display=x===id?'block':'none';currentView=id;window.scrollTo(0,0);if(id==='menu')requestAnimationFrame(syncHeader);renderCurrent();updateMainButton();}
+function showScreen(id){if(id==='checkout'&&currentView!=='checkout')requestedSlot='asap';for(const x of ['menu','profile','profile-favs','profile-history','checkout'])$(x).style.display=x===id?'block':'none';currentView=id;if(id==='checkout'){nextStatus=Math.min(nextStatus,performance.now()+8000);scheduleStatus();}window.scrollTo(0,0);if(id==='menu')requestAnimationFrame(syncHeader);renderCurrent();updateMainButton();}
 function renderCurrent(){if(!catalog){updateScheduleBanner();const n=clear($('items-container'));n.append(el('div','empty-hint','Загружаем меню. Если соединение недоступно, попробуйте открыть меню снова.'));return;}if(currentView==='menu'){renderItems();renderLiveOrder();}else if(currentView==='checkout'){renderCheckoutCart();buildTimeSlots();}else if(currentView==='profile')renderProfile();else if(currentView==='profile-favs')renderFavorites();else if(currentView==='profile-history')renderHistory();updateMainButton();}
 function productCount(pid){let n=0;for(const i of cart.values())if(i.prodId===pid)n+=i.count;return n;}
-function renderItems(){if(!catalog){renderCurrent();return;}updateScheduleBanner();const container=clear($('items-container')),grid=menuViewMode==='grid';container.className=grid?'items-grid':'items-list';const r=getScheduleRules();for(const p of products.values()){if(p.category!==currentCategory)continue;const stopped=stopList.has(p.id),kitchen=!p.is_drink&&r.isKitchenClosed,disabled=stopped||kitchen,n=productCount(p.id);const price=(p.variants.length>1?'от ':'')+Math.min(...p.variants.map(v=>v.price))+' ₽';const hint=p.variants[0].size?p.variants.map(v=>v.size).join(' / '):p.desc;const label=stopped?'Отсутствует':kitchen?'До '+formatMinToHHMM(r.kitchen_close):n?'Выбрано: '+n:'Выбрать';const button=el('button',(grid?'grid-open-btn':'open-btn')+(disabled?' disabled-btn':n?' in-cart':''),label);button.type='button';const card=el('div',(grid?'grid-card':'item')+(disabled?' disabled-item':''));card.addEventListener('click',()=>openProduct(p.id));if(grid){add(card,add(el('div'),imageFor(p),el('span','grid-card-title',p.title),el('span','grid-card-desc',hint)),add(el('div'),el('span','grid-card-price',price),button));}else{add(card,imageFor(p),add(el('div','item-info'),el('span','item-title',p.title),el('span','item-desc',hint),el('span','item-price',price)),button);}container.append(card);}requestAnimationFrame(syncHeader);}
+function renderItems(){if(!catalog){renderCurrent();return;}updateScheduleBanner();const container=clear($('items-container')),grid=menuViewMode==='grid';container.className=grid?'items-grid':'items-list';const r=getScheduleRules();for(const p of products.values()){if(p.category!==currentCategory)continue;const stopped=stopList.has(p.id),kitchen=!p.is_drink&&r.isKitchenClosed,disabled=stopped||kitchen,n=productCount(p.id);const price=(p.variants.length>1?'от ':'')+Math.min(...p.variants.map(v=>v.price))+' ₽';const hint=p.variants[0].size?p.variants.map(v=>v.size).join(' / '):p.desc;const label=stopped?'Отсутствует':kitchen?'До '+formatMinToHHMM(r.kitchen_close):n?'Выбрано: '+n:'Выбрать';const button=el('button',(grid?'grid-open-btn':'open-btn')+(disabled?' disabled-btn':n?' in-cart':''),label);button.type='button';const card=el('div',(grid?'grid-card':'item')+(disabled?' disabled-item':''));card.addEventListener('click',()=>openProduct(p.id));if(grid){add(card,add(el('div'),imageFor(p,'',container.childElementCount<4),el('span','grid-card-title',p.title),el('span','grid-card-desc',hint)),add(el('div'),el('span','grid-card-price',price),button));}else{add(card,imageFor(p,'',container.childElementCount<3),add(el('div','item-info'),el('span','item-title',p.title),el('span','item-desc',hint),el('span','item-price',price)),button);}container.append(card);}requestAnimationFrame(syncHeader);}
 function openProduct(pid){const p=products.get(pid);if(!p)return;if(stopList.has(pid)){alertUser('«'+p.title+'» сейчас отсутствует.');return;}const r=getScheduleRules();if(!p.is_drink&&r.isKitchenClosed){alertUser('Кухня сегодня работала до '+formatMinToHHMM(r.kitchen_close)+'. Сейчас можно заказать только напитки.');return;}modalState=configDefault(p);renderModal();document.querySelector('#product-modal .modal-card').scrollTop=0;$('categories-wrap').style.visibility='hidden';document.documentElement.classList.add('modal-open');document.body.classList.add('modal-open');$('product-modal').classList.add('active');}
 function closeModal(){$('product-modal').classList.remove('active');$('categories-wrap').style.visibility='';document.documentElement.classList.remove('modal-open');document.body.classList.remove('modal-open');modalState=null;}
 function setModal(prop,value){if(!modalState)return;modalState[prop]=value;renderModal();}
@@ -386,7 +401,7 @@ async function confirmReceived(order){
     }catch(e){alertUser(e.message||'Не удалось подтвердить получение. Повторите попытку.');}
     finally{receivedPending.delete(key);refreshReceivedView();}
 }
-function activeCard(order,processing=false){const n=el('div','live-order-card'+(order.status==='ready'?' ready':''));let label=processing?'⏳ Банк обрабатывает платёж':order.status==='ready'?'🎉 Ваш заказ готов. Ждем вас на стойке':order.status==='scheduled'?'📅 Предзаказ принят ('+safeText(order.ready_label)+')':'⏳ Бариста готовит ваш заказ ('+safeText(order.ready_label)+')';if(order.status==='payment_review')label='⚠️ Платёж требует проверки';add(n,el('span','live-order-title',label),el('span','live-order-sub',(order.order_no?'Заказ №'+order.order_no+' • ':'')+(order.short_items||'')+(processing?' Не оплачивайте повторно.':'')));if(!processing&&canConfirmReceived(order)){const b=btn('order-received-btn','✓ Заказ уже у меня',e=>{e.stopPropagation();void confirmReceived(order);});b.disabled=receivedPending.has(order.order_key)||!sessionToken||authExpired;if(receivedPending.has(order.order_key))b.textContent='Подтверждаем…';n.append(b);}return n;}
+function activeCard(order,processing=false){const n=el('div','live-order-card'+(order.status==='ready'?' ready':''));let label=processing?'⏳ Банк обрабатывает платёж':order.status==='ready'?'🎉 Ваш заказ готов. Ждем вас на стойке':order.status==='scheduled'?'📅 Предзаказ принят ('+safeText(order.ready_label)+')':'⏳ Бариста готовит ваш заказ ('+safeText(order.ready_label)+')';if(order.status==='payment_review')label='⚠️ Платёж требует проверки';add(n,el('span','live-order-title',label),el('span','live-order-sub',(order.order_no?'Заказ №'+order.order_no+' • ':'')+(order.short_items||'')+(processing?' Не оплачивайте повторно.':'')));if(!activeStatusFresh&&!processing)n.append(el('span','live-order-sub','Статус может быть неактуален.'));if(!processing&&canConfirmReceived(order)){const b=btn('order-received-btn','✓ Заказ уже у меня',e=>{e.stopPropagation();void confirmReceived(order);});b.disabled=receivedPending.has(order.order_key)||!sessionToken||authExpired;if(receivedPending.has(order.order_key))b.textContent='Подтверждаем…';n.append(b);}return n;}
 function renderLiveOrder(){const n=clear($('menu-live-order')),o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;n.style.display=o?'block':'none';if(o)n.append(activeCard(o,!!processingOrder));}
 function renderProfile(){const n=clear($('profile-active-order'));const o=processingOrder||((attemptState&&attemptState.status==='payment_review')?attemptState:null)||activeOrder;if(o){const c=activeCard(o,!!processingOrder);c.style.cursor='default';if(o.payment_confirmed)c.append(el('span','live-order-sub','Оплачено: '+o.total_sum+' ₽ (в '+safeText(o.paid_time)+') • Время: '+safeText(o.ready_label)));if(!activeStatusFresh)c.append(el('span','live-order-sub','Не удалось обновить статус.'));n.append(c);}else n.append(el('div','empty-hint',activeStatusFresh?'Сейчас нет активных заказов в работе':'Статус заказа пока недоступен'));$('favs-count-badge').textContent=userFavorites.length;$('hist-count-badge').textContent=userHistory.length;}
 function openProfile(){closeModal();showScreen('profile');void fetchStatus();}
@@ -403,11 +418,69 @@ function openExternal(url){try{const u=new URL(url);if(u.protocol!=='https:'||![
 // === СТАТУСЫ И ОПЛАТА ===
 function normalizeOrder(o){if(!plain(o)||!str(o.order_key,100)||!str(o.status,30)||!int(o.total_sum,0,20000000))return null;if(!['pending','expired','payment_processing','payment_review','scheduled','cooking','ready'].includes(o.status))return null;return o;}
 async function refreshAttempt(){if(!attempt||!sessionToken||authExpired)return null;const id=attempt.operation_id;const d=await api('/payment_status?operation_id='+encodeURIComponent(id),{auth:true,timeout:5000});if(!attempt||attempt.operation_id!==id)return null;const o=d.order===null?null:normalizeOrder(d.order);if(d.order!==null&&!o)throw new ApiError('Некорректный статус заказа.');attemptState=o;if(o&&o.payment_confirmed){recordPaidOrder(o);return o;}if(o&&o.status==='payment_processing'){processingOrder=o;debug('⏳ Банк обрабатывает платёж. Не оплачивайте заказ повторно.');}else if(o&&o.status==='payment_review'){if(o.review_resolved===true){attempt=null;attemptState=null;saveAttempt();debug('Администратор завершил проверку платежа. Корзина сохранена. Перед новым заказом уточните результат у администратора.');alertUser('Проверка прежнего платежа завершена. Уточните результат у администратора, прежде чем оплачивать новый заказ.');}else debug('⚠️ Платёж требует проверки. Не оплачивайте заказ повторно. Обратитесь к администратору.');}else if(o&&o.status==='expired'){if(processingOrder?.order_key===o.order_key)processingOrder=null;attempt=null;attemptState=null;saveAttempt();debug('Срок действия счёта истёк. Можно оформить заказ заново.');}else if(!o){attemptState=null;/* A network timeout can occur before invoice creation commits. Keep the same operation ID for retries. */}renderCurrent();return o;}
-async function fetchStatus(){if(statusPromise)return statusPromise;if(!sessionToken||authExpired||document.hidden||critical)return;statusPromise=(async()=>{try{const d=await api('/order_status',{auth:true,timeout:5000});activeOrder=d.active_order===null?null:normalizeOrder(d.active_order);if(isReceived(activeOrder))activeOrder=null;processingOrder=d.processing===null?null:normalizeOrder(d.processing);activeStatusFresh=true;pollErrors=0;if(attempt)await refreshAttempt();renderCurrent();}catch(_){activeStatusFresh=false;pollErrors=Math.min(4,pollErrors+1);renderCurrent();}finally{statusPromise=null;scheduleStatus();}})();return statusPromise;}
-function scheduleStatus(){clearTimeout(statusTimer);if(document.hidden||authExpired||critical||!sessionToken)return;const base=activeOrder||processingOrder||attempt?8000:30000;statusTimer=setTimeout(fetchStatus,Math.min(60000,base*Math.pow(2,pollErrors))+Math.random()*800);}
-function scheduleStop(){clearTimeout(stopTimer);if(document.hidden||critical)return;stopTimer=setTimeout(async()=>{await fetchStopList();scheduleStop();},(stopFresh?15000:30000)+Math.random()*1000);}
-function scheduleMenu(){clearTimeout(menuTimer);if(document.hidden||critical)return;menuTimer=setTimeout(async()=>{await loadMenu();if(!sessionToken&&!authExpired)await authorize();scheduleMenu();},(catalogFresh?120000:30000)+Math.random()*1000);}
-function stopTimers(){clearTimeout(statusTimer);clearTimeout(stopTimer);clearTimeout(menuTimer);}
+// Single network scheduler. Separate deadlines preserve the agreed 15s stoplist / 20s order polling.
+function statusInterval(){return processingOrder||attempt||invoiceOpen||isSubmitting||currentView==='checkout'?8000:activeOrder?20000:30000;}
+function syncOnce(wantStop,wantStatus){
+    const run=async()=>{
+        if(critical)return false;
+        const withStatus=wantStatus&&!!sessionToken&&!authExpired;
+        try{
+            const oldVersion=catalogVersion;
+            const d=await api('/sync?version='+encodeURIComponent(catalogVersion)+'&stop='+(wantStop?'1':'0')+'&status='+(withStatus?'1':'0'),{auth:withStatus,timeout:10000});
+            if(d.catalog_version!==catalogVersion||!catalog){applyCatalog(d.catalog,d.catalog_version);writeLocal(CACHE_KEY,{catalog,version:catalogVersion},MAX_MENU_BYTES);}
+            if(!catalog||d.catalog_version!==catalogVersion)throw new ApiError('Некорректная версия меню.');
+            catalogFresh=true;ordersEnabled=d.orders_enabled===true;
+            if(user&&!storageLoaded)loadStorageData();
+            let changed=oldVersion!==catalogVersion;
+            if(oldVersion&&changed){closeModal();rebuildCart(true);notice('Меню обновлено. Проверьте стоимость и состав корзины.');}
+            if(wantStop){
+                if(!Array.isArray(d.stoplist)||d.stoplist.length>1000||!d.stoplist.every(safeId))throw new ApiError('Некорректный стоп-лист.');
+                const next=new Set(d.stoplist);changed=changed||next.size!==stopList.size||[...next].some(x=>!stopList.has(x));stopList=next;stopFresh=true;stopUpdated=performance.now();nextStop=stopUpdated+15000;
+                if(modalState&&stopList.has(modalState.prodId)){closeModal();alertUser('Эта позиция сейчас отсутствует.');}
+            }
+            if(withStatus){
+                const nextActive=d.active_order===null?null:normalizeOrder(d.active_order),nextProcessing=d.processing===null?null:normalizeOrder(d.processing);
+                if((d.active_order!==null&&!nextActive)||(d.processing!==null&&!nextProcessing))throw new ApiError('Некорректный статус заказа.');
+                activeOrder=isReceived(nextActive)?null:nextActive;processingOrder=nextProcessing;activeStatusFresh=true;nextStatus=performance.now()+statusInterval();
+                if(!changed)refreshReceivedView();
+            }
+            if(!authExpired&&stopFresh&&!(!sessionToken&&tg?.initData)&&(!oldVersion||oldVersion===catalogVersion))notice(ordersEnabled?'':'Приём новых заказов временно приостановлен.');
+            if(changed)renderCurrent();else{updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();}
+            pollErrors=0;nextSync=0;return true;
+        }catch(e){
+            catalogFresh=false;if(wantStop)stopFresh=false;if(withStatus)activeStatusFresh=false;
+            pollErrors=Math.min(5,pollErrors+1);nextSync=performance.now()+Math.min(60000,Math.max(e.status===429?15000:0,2000*Math.pow(2,pollErrors-1)));
+            if(!authExpired)notice('Нет связи с сервером. Восстанавливаем подключение. Корзина сохранена.');
+            if(!catalog)loadCachedMenu();renderCurrent();return false;
+        }finally{updateMainButton();}
+    };
+    const result=syncTail.then(run,run);syncTail=result.catch(()=>{});return result;
+}
+async function fetchStatus(){
+    if(statusPromise)return statusPromise;if(!sessionToken||authExpired||document.hidden||critical)return;
+    statusPromise=(async()=>{try{const ok=await syncOnce(performance.now()>=nextStop,true);if(ok&&attempt){await refreshAttempt();paymentErrors=0;}}catch(e){activeStatusFresh=false;paymentErrors=Math.min(5,paymentErrors+1);nextSync=Math.max(nextSync,performance.now()+Math.min(60000,Math.max(e.status===429?15000:0,8000*Math.pow(2,paymentErrors-1))));renderCurrent();}finally{statusPromise=null;scheduleStatus();}})();return statusPromise;
+}
+function scheduleStatus(){
+    clearTimeout(statusTimer);if(document.hidden||critical)return;
+    const now=performance.now(),due=[nextStop];
+    if(sessionToken&&!authExpired){nextStatus=Math.min(nextStatus,now+statusInterval());due.push(nextStatus);}
+    else if(!authExpired&&tg?.initData)due.push(authRetryAt);
+    statusTimer=setTimeout(syncCycle,Math.max(100,Math.max(nextSync,Math.min(...due))-now));
+}
+async function syncCycle(force=false){
+    if(cyclePromise)return cyclePromise;if(document.hidden||critical)return;
+    cyclePromise=(async()=>{
+        const now=performance.now();
+        if(!sessionToken&&!authExpired&&tg?.initData&&(force||now>=authRetryAt))await authorize();
+        if(document.hidden||critical)return;
+        const stopDue=force||performance.now()>=nextStop;
+        const statusDue=!!sessionToken&&!authExpired&&(force||performance.now()>=nextStatus);
+        if(statusDue){if(statusPromise)await statusPromise;else await fetchStatus();if(stopDue&&performance.now()>=nextStop&&!statusPromise&&force&&nextSync===0)await syncOnce(true,false);}
+        else if(stopDue||!catalog)await syncOnce(true,false);
+    })();
+    try{await cyclePromise;}finally{cyclePromise=null;scheduleStatus();}
+}
+function stopTimers(){clearTimeout(statusTimer);}
 function invoiceUrlValid(value){try{const u=new URL(value);return u.protocol==='https:'&&['t.me','telegram.me'].includes(u.hostname)&&!u.username&&!u.password;}catch(_){return false;}}
 function sameAttempt(a,items,mode,target,total){return a&&a.signature===cartSignature(items)&&a.request.catalog_version===catalogVersion&&a.request.expected_total===total&&a.request.target_mode===mode&&(mode==='asap'||a.request.target_hhmm===target);}
 function finishInvoiceUI(){clearTimeout(invoiceWatchdog);invoiceWatchdog=null;invoiceOpen=false;invoiceOperation=null;isSubmitting=false;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();}
@@ -422,7 +495,7 @@ async function processOrderPayment(){
         if(attempt){const old=await refreshAttempt();if(old&&old.payment_confirmed){debug('Предыдущий платёж подтверждён.');return;}if(old&&['payment_processing','payment_review'].includes(old.status)){debug('Предыдущий платёж ещё обрабатывается или требует проверки.');return;}}
         if(processingOrder){debug('Предыдущий платёж ещё обрабатывается.');return;}
         const previousVersion=catalogVersion,previousTotal=cartTotals().total;
-        const okMenu=await loadMenu(),okStop=await fetchStopList();if(!okMenu||!okStop||!ordersEnabled){debug('Оплата временно недоступна. Корзина сохранена.');return;}
+        const okSync=await syncOnce(true,false);if(!okSync||!ordersEnabled){debug('Оплата временно недоступна. Корзина сохранена.');return;}
         if(previousVersion!==catalogVersion||previousTotal!==cartTotals().total){debug('Стоимость или меню изменились. Проверьте корзину и нажмите «Оплатить» ещё раз.');return;}
         if([...cart.values()].some(i=>stopList.has(i.prodId))){debug('Удалите отсутствующие позиции из корзины.');return;}
         if(!buildTimeSlots()){debug('Выбранное время недоступно.');return;}
@@ -454,7 +527,7 @@ async function processOrderPayment(){
         invoiceOpen=true;invoiceOperation=attempt.operation_id;const invoiceOp=invoiceOperation;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();
         try{tg.openInvoice(link,status=>{void invoiceResult(status,invoiceOp);});if(invoiceOpen)invoiceWatchdog=setTimeout(()=>{finishInvoiceUI();void fetchStatus();debug('Проверяем состояние счёта. Не оплачивайте повторно до проверки.');},120000);}catch(_){invoiceOpen=false;invoiceOperation=null;throw new ApiError('Не удалось открыть форму оплаты. Повторите с тем же счётом.');}
     }catch(e){if(e.code==='catalog_changed'){attempt=null;attemptState=null;saveAttempt();await loadMenu();debug('Меню обновилось. Проверьте корзину перед оплатой.');}else if(e.status===400&&!attemptState){attempt=null;saveAttempt();debug(e.message);}else{debug(e.message||'Ошибка оплаты. Корзина сохранена.');if(e.code==='payment_processing')void fetchStatus();}}
-    finally{isSubmitting=false;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();scheduleStatus();}
+    finally{isSubmitting=false;tgCall(()=>tg.MainButton.hideProgress());updateMainButton();nextStatus=Math.min(nextStatus,performance.now()+statusInterval());scheduleStatus();}
 }
 function mainClick(){if(isSubmitting||invoiceOpen)return;if(currentView!=='checkout'){if(!cart.size)return;closeModal();showScreen('checkout');void fetchStopList();}else void processOrderPayment();}
 
@@ -466,16 +539,16 @@ function bindUI(){
     for(const b of document.querySelectorAll('.cat-btn'))b.addEventListener('click',()=>{currentCategory=b.dataset.category;for(const x of document.querySelectorAll('.cat-btn'))x.classList.toggle('active',x===b);renderItems();window.scrollTo(0,0);});
     $('profile-back').addEventListener('click',backToMenu);$('checkout-back').addEventListener('click',backToMenu);$('favs-back').addEventListener('click',openProfile);$('history-back').addEventListener('click',openProfile);$('favs-btn').addEventListener('click',()=>showScreen('profile-favs'));$('history-btn').addEventListener('click',()=>showScreen('profile-history'));
     $('tips-btn').addEventListener('click',()=>openExternal(TIPS_URL));$('yandex-btn').addEventListener('click',()=>openExternal(YANDEX_REVIEWS_URL));$('twogis-btn').addEventListener('click',()=>openExternal(TWOGIS_REVIEWS_URL));$('modal-close').addEventListener('click',closeModal);$('product-modal').addEventListener('click',e=>{if(e.target===$('product-modal'))closeModal();});$('fallback-main').addEventListener('click',mainClick);$('ready-time-select').addEventListener('change',()=>{requestedSlot=$('ready-time-select').value;updateMainButton();});$('categories-bar').addEventListener('scroll',updateCategoriesFade,{passive:true});window.addEventListener('resize',syncHeader,{passive:true});if(typeof ResizeObserver==='function')new ResizeObserver(syncHeader).observe($('fixed-top-header'));
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){stopTimers();return;}if(critical)return;void resume();});window.addEventListener('online',()=>{if(!critical)void resume();});window.addEventListener('offline',()=>{stopFresh=false;notice('Нет интернета. Корзина сохранена.');updateMainButton();});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){stopTimers();return;}if(critical)return;void resume();});window.addEventListener('online',()=>{missingImages.clear();if(!critical)void resume();});window.addEventListener('offline',()=>{stopFresh=false;notice('Нет интернета. Корзина сохранена.');updateMainButton();});
     window.addEventListener('error',e=>{if(e.target instanceof HTMLImageElement)return;if(e instanceof ErrorEvent){saveCart();showFatal('Произошла ошибка приложения. Закройте меню и откройте его заново. Корзина сохранена.');}});
     window.addEventListener('unhandledrejection',()=>{saveCart();showFatal('Произошла ошибка приложения. Откройте меню заново. Корзина сохранена.');});
     setInterval(()=>{if(!document.hidden&&!critical){updateScheduleBanner();if(currentView==='checkout')buildTimeSlots();updateMainButton();}},60000);
 }
-async function resume(){stopTimers();if(authExpired){notice('Сессия истекла. Откройте меню заново.');return;}await Promise.all([loadMenu(),fetchStopList()]);if(!sessionToken)await authorize();if(sessionToken)await fetchStatus();scheduleStop();scheduleMenu();scheduleStatus();updateMainButton();}
+async function resume(){stopTimers();nextSync=0;authRetryAt=0;nextStop=0;nextStatus=0;await syncCycle(true);updateMainButton();}
 async function init(){bindCalidoTheme();bindUI();initSnow();syncViewToggle();loadCachedMenu();if(catalog)renderCurrent();
     if(!tg||typeof tg.ready!=='function'){showFatal('Не удалось загрузить Telegram SDK. Проверьте интернет и откройте меню через Telegram.');return;}
     tgCall(()=>tg.ready());tgCall(()=>tg.expand());if(typeof tg.requestFullscreen==='function')tgCall(()=>tg.requestFullscreen());if(tg.MainButton&&typeof tg.MainButton.onClick==='function')tgCall(()=>tg.MainButton.onClick(mainClick));showRecovered();
-    await Promise.all([loadMenu(),authorize(),fetchStopList()]);if(user&&catalog&&!storageLoaded)loadStorageData();if(!catalog)notice('Меню недоступно. Попробуйте открыть его снова после восстановления сервера.');if(sessionToken)await fetchStatus();renderCurrent();scheduleStop();scheduleMenu();scheduleStatus();requestAnimationFrame(syncHeader);
+    await syncCycle(true);if(user&&catalog&&!storageLoaded)loadStorageData();if(!catalog)notice('Меню недоступно. Попробуйте открыть его снова после восстановления сервера.');renderCurrent();scheduleStatus();requestAnimationFrame(syncHeader);
 }
 init().catch(()=>showFatal('Не удалось запустить меню. Закройте его и откройте заново через Telegram.'));
 })();
