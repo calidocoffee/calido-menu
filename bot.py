@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Calido Coffee 2.0.3 — backend. Python 3.10+; PostgreSQL; one polling instance.
+"""Calido Coffee 2.0.5 — backend. Python 3.10+; PostgreSQL; one polling instance.
 Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, psycopg2, waitress.
 No automatic refunds or payment creation via the direct YooKassa API.
 """
@@ -51,7 +51,7 @@ ORDERS_ENABLED = os.environ.get('ORDERS_ENABLED', '1') == '1'
 # Trust Railway's documented X-Real-IP only when exclusively behind Railway's public proxy.
 TRUST_RAILWAY_PROXY = os.environ.get('TRUST_RAILWAY_PROXY', '1' if os.environ.get('RAILWAY_PROJECT_ID') else '0') == '1'
 # Увеличивайте версию при публикации нового index.html (после успешной GitHub Pages).
-MINI_APP_VERSION = '35'
+MINI_APP_VERSION = '37'
 MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=' + MINI_APP_VERSION
 FRONTEND_ORIGIN = 'https://calidocoffee.github.io'
 SARATOV_TZ = timezone(timedelta(hours=4))
@@ -698,6 +698,7 @@ def init_db():
             'target_mode':"TEXT NOT NULL DEFAULT 'fixed'",'invoice_link':'TEXT','invoice_lease':'DOUBLE PRECISION',
             'invoice_claim':'TEXT','processing_at':'DOUBLE PRECISION','precheckout_id':'TEXT',
             'provider_charge_id':'TEXT','issue':'TEXT','updated_at':'DOUBLE PRECISION',
+            'customer_received_at':'DOUBLE PRECISION',
         }.items():
             cur.execute(f'ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {definition}')
         cur.execute('''CREATE TABLE IF NOT EXISTS stop_list (prod_id TEXT PRIMARY KEY);
@@ -1170,7 +1171,7 @@ def lock_user(cur,uid):
     cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',(f'calido-user:{uid}',))
 
 def order_public(row,include_invoice=False):
-    data={k:row.get(k) for k in ('order_key','order_no','status','ready_label','target_hhmm','target_at','total_sum','paid_time','paid_at','ready_at','short_items','created_at')}
+    data={k:row.get(k) for k in ('order_key','order_no','status','ready_label','target_hhmm','target_at','total_sum','paid_time','paid_at','ready_at','short_items','created_at','customer_received_at')}
     data['payment_confirmed']=bool(row.get('paid_at')) and row.get('status') in ('scheduled','cooking','ready')
     if include_invoice and row['status']=='pending' and time.time()-row['created_at']<INVOICE_TTL:
         data['invoice_link']=row.get('invoice_link')
@@ -1281,9 +1282,30 @@ def order_status():
     if not take_rate(('status',uid),20): return api_error('Слишком много запросов.',429,'rate_limit')
     with db_conn(http=True) as conn,conn.cursor() as cur:
         cur.execute('''SELECT * FROM orders WHERE chat_id=%s AND status IN ('scheduled','cooking','ready')
-            AND paid_at>%s AND (status<>'ready' OR ready_at>%s) ORDER BY paid_at DESC LIMIT 1''',(uid,now-43200,now-2700)); row=cur.fetchone()
+            AND customer_received_at IS NULL AND paid_at>%s AND (status<>'ready' OR ready_at>%s) ORDER BY paid_at DESC LIMIT 1''',(uid,now-43200,now-2700)); row=cur.fetchone()
         cur.execute("SELECT order_key,order_no,status,total_sum,operation_id FROM orders WHERE chat_id=%s AND status='payment_processing' ORDER BY processing_at DESC LIMIT 1",(uid,)); processing=cur.fetchone()
     return jsonify(ok=True,active_order=order_public(row) if row else None,processing=dict(processing) if processing else None,server_time=now)
+
+@app.route('/order_received',methods=['POST'])
+def order_received():
+    user=session_user(); uid=user['id']
+    if not take_rate(('received',uid),10): return api_error('Слишком много запросов. Повторите позже.',429,'rate_limit')
+    body=request.get_json(silent=True)
+    key=body.get('order_key') if isinstance(body,dict) else None
+    if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',key): raise BadRequest('Некорректный идентификатор заказа.')
+    now=time.time()
+    with db_conn(http=True) as conn,conn.cursor() as cur:
+        cur.execute('SELECT order_key,status,paid_at,customer_received_at FROM orders WHERE order_key=%s AND chat_id=%s FOR UPDATE',(key,uid))
+        o=cur.fetchone()
+        if not o: return api_error('Заказ не найден.',404,'not_found')
+        if o['paid_at'] is None or o['status'] not in ('cooking','ready'):
+            raise Conflict('Подтвердить получение этого заказа пока нельзя.')
+        received=o['customer_received_at']
+        if received is None:
+            cur.execute('UPDATE orders SET customer_received_at=%s WHERE order_key=%s AND chat_id=%s',(now,key,uid))
+            order_event(cur,key,o['status'],o['status'],uid,'customer_received')
+            received=now
+    return jsonify(ok=True,order_key=key,customer_received_at=received,server_time=now)
 
 # === ПЛАТЁЖНЫЕ СОБЫТИЯ TELEGRAM ===
 def answer_checkout(query,ok,reason=''):
@@ -1784,17 +1806,30 @@ def stop_callback(call):
     except Exception as e:
         if getattr(e,'error_code',None)!=400: report_error('stoplist_edit',e)
 
-def ready_callback(call):
-    uid=call.from_user.id; chat=call.message.chat.id
-    if not can_ready(uid,chat): denied_action(uid,'ready'); callback_reply(call,'Нет доступа.'); return
-    key=call.data[len('ready_'):]; now=time.time()
+def mark_staff_ready(uid,*,key=None,number=None):
+    """One atomic readiness transition for both the button and the fallback command."""
+    if (key is None)==(number is None): raise ValueError('Specify exactly one order identifier')
+    now=time.time()
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute("UPDATE orders SET status='ready',ready_at=%s,updated_at=%s WHERE order_key=%s AND status='cooking' AND paid_at IS NOT NULL RETURNING chat_id,order_no",(now,now,key)); o=cur.fetchone()
+        if key is not None:
+            cur.execute("UPDATE orders SET status='ready',ready_at=%s,updated_at=%s WHERE order_key=%s AND status='cooking' AND paid_at IS NOT NULL RETURNING order_key,chat_id,order_no",(now,now,key))
+        else:
+            cur.execute("UPDATE orders SET status='ready',ready_at=%s,updated_at=%s WHERE order_no=%s AND status='cooking' AND paid_at IS NOT NULL RETURNING order_key,chat_id,order_no",(now,now,number))
+        o=cur.fetchone()
         if o:
+            key=o['order_key']
             order_event(cur,key,'cooking','ready',uid,'staff_ready'); audit(cur,uid,'order_ready',key)
             enqueue(cur,'client-ready:'+key,o['chat_id'],'client',f'Мы уже все приготовили! Ждем Вас🫶🏻\nЗаказ №{o["order_no"]}',key)
             # Prevent unsent duplicate preparation notifications after this action, if a retry is still queued.
             cur.execute("UPDATE notification_outbox SET terminal=TRUE WHERE order_key=%s AND kind IN ('barista','reminder') AND delivered_at IS NULL AND lease_token IS NULL",(key,))
+    return o
+
+
+def ready_callback(call):
+    uid=call.from_user.id; chat=call.message.chat.id
+    if not can_ready(uid,chat): denied_action(uid,'ready'); callback_reply(call,'Нет доступа.'); return
+    key=call.data[len('ready_'):]
+    o=mark_staff_ready(uid,key=key)
     if not o:
         callback_reply(call,'Заказ уже готов или не найден.')
         try: bot.edit_message_reply_markup(chat,call.message.message_id,reply_markup=None)
@@ -1809,8 +1844,57 @@ def ready_callback(call):
         try: bot.edit_message_reply_markup(chat,call.message.message_id,reply_markup=None)
         except Exception: pass
 
+ACTIVE_ORDERS_PAGE_SIZE=5
+
+
+def active_order_staff_text(o):
+    scheduled=o['status']=='scheduled'
+    status='📅 Предзаказ: пока не готовить' if scheduled else '⏳ В приготовлении'
+    target=o.get('target_at')
+    target_label=saratov_now(target).strftime('%d.%m %H:%M') if target else (o.get('ready_label') or o.get('target_hhmm') or 'не указано')
+    text=f'Заказ №{o["order_no"]} • {status}\nОплачено: {o["total_sum"]} ₽ • {saratov_now(o["paid_at"]).strftime("%d.%m %H:%M")}\nГотовность: {target_label}'
+    if scheduled and o.get('remind_at'):
+        text+='\nНачать приготовление: '+saratov_now(o['remind_at']).strftime('%d.%m %H:%M')
+    if o.get('customer_received_at') is not None:
+        text+='\n✓ Клиент подтвердил получение: '+saratov_now(o['customer_received_at']).strftime('%d.%m %H:%M')+' (статус бариста не изменён)'
+    return text+'\n\n'+order_text(o)
+
+
+def staff_order_command(message,cmd,args):
+    uid=message.from_user.id; chat=message.chat.id
+    if not can_ready(uid,chat):
+        denied_action(uid,cmd); return
+    if cmd=='ready':
+        raw=args.strip().lstrip('№').strip()
+        if not re.fullmatch(r'[0-9]{1,19}',raw) or not 1<=int(raw)<=9223372036854775807:
+            send_text(chat,'Использование: /ready НОМЕР (например, /ready 6).'); return
+        number=int(raw); o=mark_staff_ready(uid,number=number)
+        if not o:
+            send_text(chat,f'Заказ №{number} не найден или не находится в статусе приготовления.'); return
+        send_text(chat,f'✅ Заказ №{number} готов. Уведомление гостю в очереди.'); return
+    if cmd!='active_orders': return
+    if args and (not re.fullmatch(r'[0-9]{1,5}',args) or not 1<=int(args)<=10000):
+        send_text(chat,'Использование: /active_orders или /active_orders НОМЕР_СТРАНИЦЫ'); return
+    page=int(args or '1'); size=ACTIVE_ORDERS_PAGE_SIZE
+    with db_conn() as conn,conn.cursor() as cur:
+        cur.execute("SELECT * FROM orders WHERE status IN ('scheduled','cooking') AND paid_at IS NOT NULL ORDER BY CASE status WHEN 'cooking' THEN 0 ELSE 1 END,COALESCE(target_at,paid_at),order_no LIMIT %s OFFSET %s",(size+1,(page-1)*size))
+        rows=cur.fetchall()
+    if not rows:
+        send_text(chat,'Незавершённых оплаченных заказов нет.' if page==1 else 'На этой странице заказов нет. /active_orders — первая страница.'); return
+    more=len(rows)>size
+    send_text(chat,f'📋 Активные заказы • страница {page}\nВосстановленные карточки, не новые заказы. Сверяйте номер заказа.')
+    for o in rows[:size]:
+        parts=split_message(active_order_staff_text(o))
+        for i,part in enumerate(parts):
+            if len(parts)>1: part=f'Заказ №{o["order_no"]} • Часть {i+1}/{len(parts)}\n'+part
+            send_text(chat,part,ready_markup(o['order_key']) if o['status']=='cooking' and i==len(parts)-1 else None)
+    if more: send_text(chat,f'Следующая страница: /active_orders {page+1}')
+
+
 ADMIN_HELP='''☕️ Calido Coffee — команды администратора
 /stoplist — стоп-лист
+/active_orders — восстановить карточки незавершённых заказов
+/ready НОМЕР — отметить оплаченный заказ готовым
 /health — диагностика
 /queue — очередь уведомлений
 /payments — онлайн-платежи за сегодня
@@ -1958,11 +2042,13 @@ def ordinary_update(update):
             markup=InlineKeyboardMarkup(); markup.add(InlineKeyboardButton('☕️ Открыть меню Calido coffee',web_app=WebAppInfo(url=MENU_URL)))
             bot.send_message(m.chat.id,'Привет! Это Calido coffee🤎 Твой вкусный кофе и завтраки уже ждут в меню!',reply_markup=markup)
             reset_private_menu_override(m.chat.id); return
+        if cmd in ('active_orders','ready'):
+            staff_order_command(m,cmd,args); return
         admin_command(m,cmd,args)
     except Exception as e:
         report_error('telegram_command',e)
         if update.callback_query: callback_reply(update.callback_query,'Временная ошибка. Попробуйте снова.')
-        elif update.message and update.message.from_user and is_admin(update.message.from_user.id,update.message.chat.id):
+        elif update.message and update.message.from_user and can_ready(update.message.from_user.id,update.message.chat.id):
             try: bot.send_message(update.message.chat.id,'Временная ошибка выполнения команды. Проверьте Railway.')
             except Exception: pass
 
@@ -2062,10 +2148,11 @@ def run_bot():
                             except Exception as e:
                                 report_error('telegram_update',e); time.sleep(3)
                     finally:
-                        with state_lock: tenure.clear()
-                        heartbeat('poll_leader',False)
-                        heartbeat('poll',0.)
-                        heartbeat('menu_sync_ok',None)
+                        with state_lock:
+                            tenure.clear()
+                            state['poll_leader'] = False
+                            state['poll'] = 0.
+                            state['menu_sync_ok'] = None
         except Exception as e:
             report_error('poll_lock',e)
         time.sleep(POLL_LOCK_RETRY)
