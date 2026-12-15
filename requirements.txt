@@ -1,5 +1,4 @@
 pyTelegramBotAPI
-flask
-flask-cors
-psycopg2-binary
+Flask
+Flask-Cors
 waitress
