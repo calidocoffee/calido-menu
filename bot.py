@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Calido Coffee 2.2.1 — backend. Python 3.10+; PostgreSQL; one polling instance.
-Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, psycopg2, waitress.
+"""Calido Coffee 2.2.1 — backend (Bothost / SQLite). Python 3.10+; SQLite WAL; one polling instance.
+Existing dependencies: pyTelegramBotAPI, Flask, Flask-Cors, waitress.
 No automatic refunds or payment creation via the direct YooKassa API.
 """
 import os
@@ -25,9 +25,12 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
-import psycopg2
-from psycopg2 import pool
-from psycopg2.extras import RealDictCursor, Json
+import sqlite3
+import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import telebot
 from telebot import apihelper
 from telebot.types import WebAppInfo, LabeledPrice, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, MenuButtonDefault
@@ -36,20 +39,20 @@ from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 from waitress import serve
 
-# === НАСТРОЙКИ И СЕКРЕТЫ (Railway Variables) ===
+# === НАСТРОЙКИ И СЕКРЕТЫ (Bothost Environment Variables) ===
 TOKEN = os.environ.get('BOT_TOKEN', '')
 PAYMENT_TOKEN = os.environ.get('PAYMENT_TOKEN', '')
 ADMIN_ID = int(os.environ.get('ADMIN_ID', '0'))
 BARISTA_CHAT_ID = int(os.environ.get('BARISTA_CHAT_ID', '0'))
 BARISTA_USER_IDS = {int(x.strip()) for x in os.environ.get('BARISTA_USER_IDS', '').split(',') if x.strip()}
-DATABASE_URL = os.environ.get('DATABASE_URL', '')
+DB_PATH = os.environ.get('DB_PATH', '/app/data/calido.db').strip() or '/app/data/calido.db'
 YOOKASSA_SHOP_ID = os.environ.get('YOOKASSA_SHOP_ID', '').strip()
 YOOKASSA_SECRET_KEY = os.environ.get('YOOKASSA_SECRET_KEY', '').strip()
 YOOKASSA_VAT_CODE = int(os.environ.get('YOOKASSA_VAT_CODE', '1'))
 # Optional maintenance switch. Existing payments and notices continue to be processed.
 ORDERS_ENABLED = os.environ.get('ORDERS_ENABLED', '1') == '1'
-# Trust Railway's documented X-Real-IP only when exclusively behind Railway's public proxy.
-TRUST_RAILWAY_PROXY = os.environ.get('TRUST_RAILWAY_PROXY', '1' if os.environ.get('RAILWAY_PROJECT_ID') else '0') == '1'
+# Trust X-Real-IP only when explicitly enabled behind a trusted reverse proxy.
+TRUST_RAILWAY_PROXY = os.environ.get('TRUST_PROXY', os.environ.get('TRUST_RAILWAY_PROXY', '0')) == '1'
 # Увеличивайте версию при публикации нового index.html (после успешной GitHub Pages).
 MINI_APP_VERSION = '39'
 MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=' + MINI_APP_VERSION
@@ -608,7 +611,8 @@ def report_error(area, exc=None):
         code = getattr(exc, 'error_code', None)
         if type(code) is int and 100 <= code <= 599:
             typ += f' HTTP {code}'
-    if getattr(exc,'pgcode',None)=='53100': DISK_FAULT.set()
+    if isinstance(exc, sqlite3.OperationalError) and 'full' in str(exc).lower(): DISK_FAULT.set()
+    elif isinstance(exc, OSError) and getattr(exc, 'errno', None) == errno.ENOSPC: DISK_FAULT.set()
     with err_lock:
         errors.append((time.time(), area[:80], typ[:80]))
     log.warning('%s: %s', area, typ)
@@ -621,33 +625,135 @@ class AuthError(Exception):
         super().__init__(message)
         self.reason = reason
 
-db_pool = None
-pool_lock = threading.Lock()
-db_slots = threading.BoundedSemaphore(DB_MAX)
+_JSON_COLS = {'items_json', 'user_json'}
+_BOOL_COLS = {'is_delayed', 'has_food', 'test_order', 'refund_hold', 'revoked', 'ready_button', 'terminal', 'alert_sent', 'active', 'test', 'accepted'}
+
+class _JsonParam:
+    __slots__ = ('value',)
+    def __init__(self, value):
+        self.value = value
+
+def Json(value):
+    return _JsonParam(value)
+
+def _adapt_param(v):
+    if isinstance(v, _JsonParam):
+        return json.dumps(v.value, ensure_ascii=False)
+    if isinstance(v, bool):
+        return 1 if v else 0
+    return v
+
+def _dict_factory(cursor, row):
+    d = {}
+    for idx, col in enumerate(cursor.description):
+        name = col[0]
+        val = row[idx]
+        if val is not None:
+            if name in _JSON_COLS and isinstance(val, str):
+                val = json.loads(val)
+            elif name in _BOOL_COLS and isinstance(val, int):
+                val = bool(val)
+        d[name] = val
+    return d
+
+class SQLiteCursor:
+    def __init__(self, raw_cur):
+        self._cur = raw_cur
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+    def execute(self, sql, params=None):
+        if params is None:
+            self._cur.execute(sql)
+        else:
+            self._cur.execute(sql, tuple(_adapt_param(x) for x in params))
+        return self
+    def executemany(self, sql, seq):
+        self._cur.executemany(sql, [tuple(_adapt_param(x) for x in row) for row in seq])
+        return self
+    def executescript(self, script):
+        self._cur.executescript(script)
+        return self
+    def fetchone(self):
+        return self._cur.fetchone()
+    def fetchall(self):
+        return self._cur.fetchall()
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+    @property
+    def lastrowid(self):
+        return self._cur.lastrowid
+    def close(self):
+        try:
+            self._cur.close()
+        except Exception:
+            pass
+
+class SQLiteConn:
+    def __init__(self, raw):
+        self._raw = raw
+    def cursor(self):
+        return SQLiteCursor(self._raw.cursor())
+    def execute(self, sql, params=None):
+        return self._raw.execute(sql, () if params is None else tuple(_adapt_param(x) for x in params))
+    def commit(self):
+        if self._raw.in_transaction:
+            self._raw.execute('COMMIT')
+    def rollback(self):
+        if self._raw.in_transaction:
+            self._raw.execute('ROLLBACK')
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+_db_conn_raw = None
+_db_lock = threading.Lock()
 http_db_slots = threading.BoundedSemaphore(6)
 invoice_slots = threading.BoundedSemaphore(4)
 
-def init_pool():
-    global db_pool
-    with pool_lock:
-        if db_pool is not None:
-            return
-        if not DATABASE_URL:
-            raise RuntimeError('DATABASE_URL не задан')
-        params = psycopg2.extensions.parse_dsn(DATABASE_URL)
-        host = params.get('host','')
-        internal = host.endswith('.railway.internal') or host in ('localhost','127.0.0.1','::1')
-        # Public connections must use TLS; verify-full can be supplied via DATABASE_URL.
-        if not internal and params.get('sslmode','prefer') not in ('require','verify-ca','verify-full'):
-            params['sslmode']='require'
-        params.update(connect_timeout=DB_CONNECT_TIMEOUT,
-                      options='-c statement_timeout=3000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=10000',
-                      application_name='calido_v2')
-        db_pool = pool.ThreadedConnectionPool(DB_MIN, DB_MAX, cursor_factory=RealDictCursor, **params)
+def _open_sqlite():
+    global _db_conn_raw
+    if _db_conn_raw is not None:
+        return _db_conn_raw
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    raw = sqlite3.connect(DB_PATH, timeout=DB_CONNECT_TIMEOUT, isolation_level=None, check_same_thread=False)
+    raw.row_factory = _dict_factory
+    raw.execute('PRAGMA journal_mode=WAL')
+    raw.execute('PRAGMA synchronous=NORMAL')
+    raw.execute('PRAGMA busy_timeout=5000')
+    raw.execute('PRAGMA temp_store=MEMORY')
+    raw.execute('PRAGMA foreign_keys=ON')
+    _db_conn_raw = raw
+    return raw
+
+def _close_sqlite():
+    global _db_conn_raw
+    if _db_conn_raw is not None:
+        try:
+            _db_conn_raw.close()
+        except Exception:
+            pass
+        _db_conn_raw = None
+
+def db_file_size():
+    total = 0
+    for suffix in ('', '-wal', '-shm'):
+        try:
+            total += os.path.getsize(DB_PATH + suffix)
+        except OSError:
+            pass
+    return total
 
 @contextmanager
 def db_conn(http=False, migration=False):
-    previous_wake = getattr(TX_EVENTS,'queued',False)
+    previous_wake = getattr(TX_EVENTS, 'queued', False)
     TX_EVENTS.queued = False
     reserved = False
     acquired = False
@@ -656,140 +762,164 @@ def db_conn(http=False, migration=False):
     try:
         if http:
             reserved = http_db_slots.acquire(timeout=DB_WAIT)
-            if not reserved: raise Busy('Сервер занят. Повторите попытку.')
-        acquired = db_slots.acquire(timeout=DB_WAIT)
-        if not acquired: raise Busy('База данных занята.')
-        init_pool()
+            if not reserved:
+                raise Busy('Сервер занят. Повторите попытку.')
+        acquired = _db_lock.acquire(timeout=DB_WAIT * (10 if migration else 1))
+        if not acquired:
+            raise Busy('База данных занята.')
         for attempt in range(2):
-            conn = db_pool.getconn()
             try:
-                if conn.closed: raise psycopg2.InterfaceError('closed')
-                conn.rollback()
-                with conn.cursor() as cur:
-                    if migration:
-                        cur.execute("SET LOCAL statement_timeout = '120s'")
-                        cur.execute("SET LOCAL lock_timeout = '15s'")
-                    cur.execute('SELECT 1')
+                raw = _open_sqlite()
+                if raw.in_transaction:
+                    raw.execute('ROLLBACK')
+                raw.execute('BEGIN IMMEDIATE')
+                conn = SQLiteConn(raw)
                 break
-            except (psycopg2.Error, OSError):
-                db_pool.putconn(conn, close=True)
+            except (sqlite3.Error, OSError):
+                _close_sqlite()
                 conn = None
-                if attempt: raise
+                if attempt:
+                    raise
         yield conn
         conn.commit()
         if TX_EVENTS.queued:
             OUTBOX_WAKE.set()
             SCHEDULER_WAKE.set()
     except BaseException as e:
-        if getattr(e,'pgcode',None)=='53100': DISK_FAULT.set()
+        if isinstance(e, sqlite3.OperationalError) and 'full' in str(e).lower():
+            DISK_FAULT.set()
+        elif isinstance(e, OSError) and getattr(e, 'errno', None) == errno.ENOSPC:
+            DISK_FAULT.set()
         if conn is not None:
-            try: conn.rollback()
-            except Exception: broken = True
-            broken = broken or isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError))
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
+            broken = broken or isinstance(e, (sqlite3.DatabaseError, OSError))
+            if broken:
+                _close_sqlite()
         raise
     finally:
-        try:
-            if conn is not None:
-                db_pool.putconn(conn, close=broken or bool(conn.closed))
-        finally:
-            if acquired: db_slots.release()
-            if reserved: http_db_slots.release()
-            TX_EVENTS.queued = previous_wake
+        if acquired:
+            _db_lock.release()
+        if reserved:
+            http_db_slots.release()
+        TX_EVENTS.queued = previous_wake
+
+def next_order_no(cur):
+    cur.execute("SELECT value FROM calido_meta WHERE key='order_no_seq'")
+    row = cur.fetchone()
+    if row:
+        val = int(row['value']) + 1
+    else:
+        cur.execute('SELECT COALESCE(MAX(order_no), 0) AS n FROM orders')
+        val = int(cur.fetchone()['n']) + 1
+    meta_write(cur, 'order_no_seq', val)
+    return val
 
 def init_db():
     with db_conn(migration=True) as conn, conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_xact_lock(614321771)")
         cur.execute('''CREATE TABLE IF NOT EXISTS orders (
-            order_key TEXT PRIMARY KEY, chat_id BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            order_key TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
             text TEXT NOT NULL, structured_receipt TEXT, ready_label TEXT, target_hhmm TEXT,
-            prep_minutes INTEGER NOT NULL DEFAULT 10, is_delayed BOOLEAN NOT NULL DEFAULT FALSE,
-            has_food BOOLEAN NOT NULL DEFAULT FALSE, total_sum INTEGER NOT NULL, short_items TEXT,
-            prod_ids TEXT, payment_charge_id TEXT, paid_time TEXT, paid_at DOUBLE PRECISION,
-            ready_at DOUBLE PRECISION, remind_at DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)''')
+            prep_minutes INTEGER NOT NULL DEFAULT 10, is_delayed INTEGER NOT NULL DEFAULT 0,
+            has_food INTEGER NOT NULL DEFAULT 0, total_sum INTEGER NOT NULL, short_items TEXT,
+            prod_ids TEXT, payment_charge_id TEXT, paid_time TEXT, paid_at REAL,
+            ready_at REAL, remind_at REAL, created_at REAL NOT NULL,
+            order_no INTEGER, operation_id TEXT, request_hash TEXT, catalog_version TEXT,
+            items_json TEXT, currency TEXT NOT NULL DEFAULT 'RUB', target_at REAL,
+            target_mode TEXT NOT NULL DEFAULT 'fixed', invoice_link TEXT, invoice_lease REAL,
+            invoice_claim TEXT, processing_at REAL, precheckout_id TEXT,
+            provider_charge_id TEXT, issue TEXT, updated_at REAL,
+            customer_received_at REAL, test_order INTEGER NOT NULL DEFAULT 0, staff_chat_id INTEGER,
+            refund_minor INTEGER NOT NULL DEFAULT 0, refund_hold INTEGER NOT NULL DEFAULT 0, refund_decision TEXT,
+            CHECK (total_sum>=0 AND prep_minutes>=0))''')
+        cur.execute('PRAGMA table_info(orders)')
+        existing_cols = {r['name'] for r in cur.fetchall()}
         for col, definition in {
             'structured_receipt':'TEXT','prod_ids':'TEXT','payment_charge_id':'TEXT',
-            'order_no':'BIGSERIAL','operation_id':'TEXT','request_hash':'TEXT','catalog_version':'TEXT',
-            'items_json':'JSONB','currency':"TEXT NOT NULL DEFAULT 'RUB'", 'target_at':'DOUBLE PRECISION',
-            'target_mode':"TEXT NOT NULL DEFAULT 'fixed'",'invoice_link':'TEXT','invoice_lease':'DOUBLE PRECISION',
-            'invoice_claim':'TEXT','processing_at':'DOUBLE PRECISION','precheckout_id':'TEXT',
-            'provider_charge_id':'TEXT','issue':'TEXT','updated_at':'DOUBLE PRECISION',
-            'customer_received_at':'DOUBLE PRECISION','test_order':'BOOLEAN NOT NULL DEFAULT FALSE','staff_chat_id':'BIGINT','refund_minor':'BIGINT NOT NULL DEFAULT 0','refund_hold':'BOOLEAN NOT NULL DEFAULT FALSE','refund_decision':'TEXT',
+            'order_no':'INTEGER','operation_id':'TEXT','request_hash':'TEXT','catalog_version':'TEXT',
+            'items_json':'TEXT','currency':"TEXT NOT NULL DEFAULT 'RUB'", 'target_at':'REAL',
+            'target_mode':"TEXT NOT NULL DEFAULT 'fixed'",'invoice_link':'TEXT','invoice_lease':'REAL',
+            'invoice_claim':'TEXT','processing_at':'REAL','precheckout_id':'TEXT',
+            'provider_charge_id':'TEXT','issue':'TEXT','updated_at':'REAL',
+            'customer_received_at':'REAL','test_order':'INTEGER NOT NULL DEFAULT 0','staff_chat_id':'INTEGER',
+            'refund_minor':'INTEGER NOT NULL DEFAULT 0','refund_hold':'INTEGER NOT NULL DEFAULT 0','refund_decision':'TEXT',
         }.items():
-            cur.execute(f'ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {definition}')
-        cur.execute('''CREATE TABLE IF NOT EXISTS stop_list (prod_id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS calido_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS payments (
-              id BIGSERIAL PRIMARY KEY, order_key TEXT, chat_id BIGINT,
+            if col not in existing_cols:
+                cur.execute(f'ALTER TABLE orders ADD COLUMN {col} {definition}')
+        for stmt in (
+            'CREATE TABLE IF NOT EXISTS stop_list (prod_id TEXT PRIMARY KEY)',
+            'CREATE TABLE IF NOT EXISTS calido_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+            '''CREATE TABLE IF NOT EXISTS payments (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, order_key TEXT, chat_id INTEGER,
               telegram_charge_id TEXT, provider_charge_id TEXT,
-              amount_minor BIGINT NOT NULL, currency TEXT NOT NULL, paid_at DOUBLE PRECISION NOT NULL,
+              amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, paid_at REAL NOT NULL,
               source TEXT NOT NULL, status TEXT NOT NULL, issue TEXT,
-              provider_status TEXT, refunded_minor BIGINT NOT NULL DEFAULT 0,
-              checked_at DOUBLE PRECISION, resolved_at DOUBLE PRECISION);
-            CREATE TABLE IF NOT EXISTS payment_refunds (
+              provider_status TEXT, refunded_minor INTEGER NOT NULL DEFAULT 0,
+              checked_at REAL, resolved_at REAL)''',
+            '''CREATE TABLE IF NOT EXISTS payment_refunds (
               refund_id TEXT PRIMARY KEY, provider_charge_id TEXT NOT NULL,
-              amount_minor BIGINT NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL,
-              created_at DOUBLE PRECISION NOT NULL);
-            CREATE TABLE IF NOT EXISTS order_events (
-              id BIGSERIAL PRIMARY KEY, order_key TEXT NOT NULL, old_status TEXT, new_status TEXT NOT NULL,
-              actor_id BIGINT, reason TEXT, created_at DOUBLE PRECISION NOT NULL);
-            CREATE TABLE IF NOT EXISTS admin_audit (
-              id BIGSERIAL PRIMARY KEY, actor_id BIGINT NOT NULL, action TEXT NOT NULL,
-              subject TEXT, created_at DOUBLE PRECISION NOT NULL);
-            CREATE TABLE IF NOT EXISTS sessions (
-              token_hash TEXT PRIMARY KEY, init_hash TEXT UNIQUE NOT NULL, chat_id BIGINT NOT NULL,
-              user_json JSONB NOT NULL, created_at DOUBLE PRECISION NOT NULL, last_seen DOUBLE PRECISION NOT NULL,
-              expires_at DOUBLE PRECISION NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE);
-            CREATE TABLE IF NOT EXISTS notification_outbox (
-              id BIGSERIAL PRIMARY KEY, event_key TEXT NOT NULL UNIQUE, order_key TEXT,
-              group_key TEXT NOT NULL, part INTEGER NOT NULL, chat_id BIGINT NOT NULL,
-              kind TEXT NOT NULL, body TEXT NOT NULL, ready_button BOOLEAN NOT NULL DEFAULT FALSE,
-              created_at DOUBLE PRECISION NOT NULL, available_at DOUBLE PRECISION NOT NULL,
-              attempts INTEGER NOT NULL DEFAULT 0, lease_until DOUBLE PRECISION, lease_token TEXT,
-              delivered_at DOUBLE PRECISION, telegram_message_id BIGINT, terminal BOOLEAN NOT NULL DEFAULT FALSE,
-              alert_sent BOOLEAN NOT NULL DEFAULT FALSE, last_error TEXT);
-            CREATE TABLE IF NOT EXISTS technical_errors (
-              id BIGSERIAL PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, area TEXT NOT NULL, kind TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS monitor_alerts (
-              key TEXT PRIMARY KEY, active BOOLEAN NOT NULL, last_alert DOUBLE PRECISION NOT NULL);
-            CREATE UNIQUE INDEX IF NOT EXISTS calido_order_no_uq ON orders(order_no);
-            CREATE UNIQUE INDEX IF NOT EXISTS calido_order_op_uq ON orders(chat_id, operation_id) WHERE operation_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS idx_orders_chat_status ON orders(chat_id,status);
-            CREATE INDEX IF NOT EXISTS idx_orders_remind ON orders(status,remind_at);
-            CREATE INDEX IF NOT EXISTS idx_orders_pending_cleanup ON orders(status,created_at);
-            CREATE INDEX IF NOT EXISTS calido_orders_paid_idx ON orders(chat_id,paid_at DESC);
-            CREATE INDEX IF NOT EXISTS calido_orders_processing_idx ON orders(processing_at) WHERE status='payment_processing';
-            CREATE UNIQUE INDEX IF NOT EXISTS calido_pay_tg_uq ON payments(telegram_charge_id) WHERE telegram_charge_id IS NOT NULL;
-            CREATE UNIQUE INDEX IF NOT EXISTS calido_pay_yk_uq ON payments(provider_charge_id) WHERE provider_charge_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS calido_pay_order_idx ON payments(order_key);
-            CREATE INDEX IF NOT EXISTS calido_pay_time_idx ON payments(paid_at DESC);
-            CREATE INDEX IF NOT EXISTS calido_pay_issues_idx ON payments(status,paid_at DESC);
-            CREATE INDEX IF NOT EXISTS calido_outbox_due_idx ON notification_outbox(available_at,id) WHERE delivered_at IS NULL AND terminal=FALSE;
-            CREATE INDEX IF NOT EXISTS calido_outbox_group_idx ON notification_outbox(group_key,part);
-            CREATE INDEX IF NOT EXISTS calido_sessions_exp_idx ON sessions(expires_at);
-            CREATE INDEX IF NOT EXISTS calido_sessions_user_idx ON sessions(chat_id);
-            CREATE INDEX IF NOT EXISTS calido_events_order_idx ON order_events(order_key,created_at);
-        ''')
+              amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL,
+              created_at REAL NOT NULL)''',
+            '''CREATE TABLE IF NOT EXISTS order_events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, order_key TEXT NOT NULL, old_status TEXT, new_status TEXT NOT NULL,
+              actor_id INTEGER, reason TEXT, created_at REAL NOT NULL)''',
+            '''CREATE TABLE IF NOT EXISTS admin_audit (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, action TEXT NOT NULL,
+              subject TEXT, created_at REAL NOT NULL)''',
+            '''CREATE TABLE IF NOT EXISTS sessions (
+              token_hash TEXT PRIMARY KEY, init_hash TEXT UNIQUE NOT NULL, chat_id INTEGER NOT NULL,
+              user_json TEXT NOT NULL, created_at REAL NOT NULL, last_seen REAL NOT NULL,
+              expires_at REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)''',
+            '''CREATE TABLE IF NOT EXISTS notification_outbox (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE, order_key TEXT,
+              group_key TEXT NOT NULL, part INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+              kind TEXT NOT NULL, body TEXT NOT NULL, ready_button INTEGER NOT NULL DEFAULT 0,
+              created_at REAL NOT NULL, available_at REAL NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, lease_until REAL, lease_token TEXT,
+              delivered_at REAL, telegram_message_id INTEGER, terminal INTEGER NOT NULL DEFAULT 0,
+              alert_sent INTEGER NOT NULL DEFAULT 0, last_error TEXT)''',
+            '''CREATE TABLE IF NOT EXISTS technical_errors (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL, area TEXT NOT NULL, kind TEXT NOT NULL)''',
+            '''CREATE TABLE IF NOT EXISTS monitor_alerts (
+              key TEXT PRIMARY KEY, active INTEGER NOT NULL, last_alert REAL NOT NULL)''',
+            'CREATE UNIQUE INDEX IF NOT EXISTS calido_order_no_uq ON orders(order_no)',
+            'CREATE UNIQUE INDEX IF NOT EXISTS calido_order_op_uq ON orders(chat_id, operation_id) WHERE operation_id IS NOT NULL',
+            'CREATE INDEX IF NOT EXISTS idx_orders_chat_status ON orders(chat_id,status)',
+            'CREATE INDEX IF NOT EXISTS idx_orders_remind ON orders(status,remind_at)',
+            'CREATE INDEX IF NOT EXISTS idx_orders_pending_cleanup ON orders(status,created_at)',
+            'CREATE INDEX IF NOT EXISTS calido_orders_paid_idx ON orders(chat_id,paid_at DESC)',
+            "CREATE INDEX IF NOT EXISTS calido_orders_processing_idx ON orders(processing_at) WHERE status='payment_processing'",
+            'CREATE UNIQUE INDEX IF NOT EXISTS calido_pay_tg_uq ON payments(telegram_charge_id) WHERE telegram_charge_id IS NOT NULL',
+            'CREATE UNIQUE INDEX IF NOT EXISTS calido_pay_yk_uq ON payments(provider_charge_id) WHERE provider_charge_id IS NOT NULL',
+            'CREATE INDEX IF NOT EXISTS calido_pay_order_idx ON payments(order_key)',
+            'CREATE INDEX IF NOT EXISTS calido_pay_time_idx ON payments(paid_at DESC)',
+            'CREATE INDEX IF NOT EXISTS calido_pay_issues_idx ON payments(status,paid_at DESC)',
+            'CREATE INDEX IF NOT EXISTS calido_outbox_due_idx ON notification_outbox(available_at,id) WHERE delivered_at IS NULL AND terminal=0',
+            'CREATE INDEX IF NOT EXISTS calido_outbox_group_idx ON notification_outbox(group_key,part)',
+            'CREATE INDEX IF NOT EXISTS calido_sessions_exp_idx ON sessions(expires_at)',
+            'CREATE INDEX IF NOT EXISTS calido_sessions_user_idx ON sessions(chat_id)',
+            'CREATE INDEX IF NOT EXISTS calido_events_order_idx ON order_events(order_key,created_at)',
+        ):
+            cur.execute(stmt)
         cur.execute("SELECT value FROM calido_meta WHERE key='v2_migrated'")
         if not cur.fetchone():
             now=time.time()
-            # Old pending/expired invoices have no durable pre-checkout marker. Do not silently delete them.
-            cur.execute("UPDATE orders SET status='payment_review', issue='legacy_unverified', updated_at=%s WHERE status IN ('pending','expired')", (now,))
+            cur.execute("UPDATE orders SET status='payment_review', issue='legacy_unverified', updated_at=? WHERE status IN ('pending','expired')", (now,))
             cur.execute('''INSERT INTO payments(order_key,chat_id,telegram_charge_id,amount_minor,currency,paid_at,source,status)
-                SELECT order_key,chat_id,payment_charge_id,total_sum::bigint*100,'RUB',paid_at,'legacy','accepted'
+                SELECT order_key,chat_id,payment_charge_id,CAST(total_sum AS INTEGER)*100,'RUB',paid_at,'legacy','accepted'
                 FROM orders WHERE paid_at IS NOT NULL AND COALESCE(payment_charge_id,'')<>''
                 ON CONFLICT DO NOTHING''')
-            cur.execute("INSERT INTO calido_meta(key,value) VALUES ('v2_migrated',%s),('reconcile_from',%s),('refund_from',%s)", (str(now),str(now-3600),str(now-3600)))
-        # Migration-safe constraints: existing rows are not destroyed by validation failures.
-        cur.execute("SELECT 1 FROM pg_constraint WHERE conname='calido_orders_nonnegative'")
-        if not cur.fetchone(): cur.execute('ALTER TABLE orders ADD CONSTRAINT calido_orders_nonnegative CHECK (total_sum>=0 AND prep_minutes>=0) NOT VALID')
+            cur.execute("INSERT INTO calido_meta(key,value) VALUES ('v2_migrated',?),('reconcile_from',?),('refund_from',?)", (str(now),str(now-3600),str(now-3600)))
     heartbeat('db', True)
 
 def order_event(cur, key, old, new, actor=None, reason=None):
-    cur.execute('INSERT INTO order_events(order_key,old_status,new_status,actor_id,reason,created_at) VALUES (%s,%s,%s,%s,%s,%s)',
+    cur.execute('INSERT INTO order_events(order_key,old_status,new_status,actor_id,reason,created_at) VALUES (?,?,?,?,?,?)',
                 (key,old,new,actor,reason,time.time()))
 
 def audit(cur, actor, action, subject=''):
-    cur.execute('INSERT INTO admin_audit(actor_id,action,subject,created_at) VALUES (%s,%s,%s,%s)', (actor,action,str(subject)[:180],time.time()))
+    cur.execute('INSERT INTO admin_audit(actor_id,action,subject,created_at) VALUES (?,?,?,?)', (actor,action,str(subject)[:180],time.time()))
 
 # === АВТОРИЗАЦИЯ И RATE LIMIT ===
 rate_lock=threading.Lock()
@@ -854,7 +984,7 @@ def session_user(cur=None):
         return session_user_from_db(c,th,now)
 
 def session_user_from_db(cur,th,now):
-    cur.execute('SELECT * FROM sessions WHERE token_hash=%s',(th,))
+    cur.execute('SELECT * FROM sessions WHERE token_hash=?',(th,))
     row=cur.fetchone()
     reason=None
     if not row: reason='session_unknown'
@@ -863,7 +993,7 @@ def session_user_from_db(cur,th,now):
     elif row['last_seen']<=now-SESSION_IDLE: reason='session_idle'
     if reason: raise AuthError('Сессия истекла. Откройте меню заново.',reason)
     if now-row['last_seen']>=60:
-        cur.execute('UPDATE sessions SET last_seen=%s WHERE token_hash=%s AND revoked=FALSE',(now,th))
+        cur.execute('UPDATE sessions SET last_seen=? WHERE token_hash=? AND revoked=0',(now,th))
     return row['user_json']
 
 # === СТОП-ЛИСТ ===
@@ -878,8 +1008,7 @@ def invalidate_stoplist():
         stop_ts=0.; stop_generation+=1
 
 def strict_stoplist(cur, lock=False):
-    # Serializes administrative edits with the final pre-checkout check.
-    if lock: cur.execute('SELECT pg_advisory_xact_lock_shared(614321772)')
+    # Serialized by the SQLite transaction lock.
     cur.execute('SELECT prod_id FROM stop_list')
     return {r['prod_id'] for r in cur.fetchall()}
 
@@ -1027,7 +1156,7 @@ def enqueue(cur, group, chat, kind, text, order_key=None, ready=False, when=None
             label='Заказ №'+number.group(1) if number else ('Заказ '+order_key if order_key else 'Calido Coffee')
             body=f'{label} • Часть {n}/{len(parts)}\n'+body
         cur.execute('''INSERT INTO notification_outbox(event_key,order_key,group_key,part,chat_id,kind,body,ready_button,created_at,available_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_key) DO NOTHING''',
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING''',
             (f'{group}:{n}',order_key,group,n,chat,kind,body,ready and n==len(parts),now,now if when is None else when))
         if cur.rowcount: TX_EVENTS.queued = True
 
@@ -1041,15 +1170,18 @@ def notification_retry(attempt): return [5,15,30,60][min(max(attempt-1,0),3)]
 def claim_notification():
     token=uuid.uuid4().hex; now=time.time()
     with db_conn() as conn, conn.cursor() as cur:
-        cur.execute('''WITH next AS (
-            SELECT n.id FROM notification_outbox n
-            WHERE n.delivered_at IS NULL AND n.terminal=FALSE AND n.available_at<=%s
-              AND (n.lease_until IS NULL OR n.lease_until<%s)
-              AND NOT EXISTS (SELECT 1 FROM notification_outbox p WHERE p.group_key=n.group_key AND p.part<n.part AND p.delivered_at IS NULL AND p.terminal=FALSE)
+        cur.execute('''SELECT n.id FROM notification_outbox n
+            WHERE n.delivered_at IS NULL AND n.terminal=0 AND n.available_at<=?
+              AND (n.lease_until IS NULL OR n.lease_until<?)
+              AND NOT EXISTS (SELECT 1 FROM notification_outbox p WHERE p.group_key=n.group_key AND p.part<n.part AND p.delivered_at IS NULL AND p.terminal=0)
             ORDER BY CASE n.kind WHEN 'barista' THEN 0 WHEN 'reminder' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,n.available_at,n.id
-            FOR UPDATE OF n SKIP LOCKED LIMIT 1)
-            UPDATE notification_outbox n SET lease_until=%s,lease_token=%s,attempts=n.attempts+1
-            FROM next WHERE n.id=next.id RETURNING n.*''',(now,now,now+45,token))
+            LIMIT 1''',(now,now))
+        picked=cur.fetchone()
+        if not picked:
+            return None
+        cur.execute('''UPDATE notification_outbox SET lease_until=?,lease_token=?,attempts=attempts+1
+            WHERE id=?''',(now+45,token,picked['id']))
+        cur.execute('SELECT * FROM notification_outbox WHERE id=?',(picked['id'],))
         return cur.fetchone()
 
 def telegram_error_info(exc):
@@ -1065,9 +1197,9 @@ def deliver_notification(row):
         key=row.get('order_key'); group=row['group_key']; late=group.startswith('late:')
         if key and (late or group in ('paid:'+key,'preorder:'+key,'reminder:'+key)):
             with db_conn() as conn,conn.cursor() as cur:
-                cur.execute('SELECT status,customer_received_at,refund_hold,refund_decision FROM orders WHERE order_key=%s',(key,)); state=cur.fetchone()
+                cur.execute('SELECT status,customer_received_at,refund_hold,refund_decision FROM orders WHERE order_key=?',(key,)); state=cur.fetchone()
                 if state and (state['refund_hold'] or state['refund_decision']=='cancel' or (late and (state['status']=='ready' or state['customer_received_at'] is not None))):
-                    cur.execute('UPDATE notification_outbox SET terminal=TRUE,lease_token=NULL,lease_until=NULL WHERE id=%s AND lease_token=%s',(row['id'],row['lease_token'])); return
+                    cur.execute('UPDATE notification_outbox SET terminal=1,lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=?',(row['id'],row['lease_token'])); return
         button=ready_markup(row['order_key']) if row['ready_button'] else None
         msg=bot.send_message(row['chat_id'],row['body'],reply_markup=button)
     except Exception as exc:
@@ -1075,23 +1207,23 @@ def deliver_notification(row):
         # A customer who blocked the bot must not clog the queue forever.
         terminal=code==403 and row['kind']=='client'
         with db_conn() as conn, conn.cursor() as cur:
-            cur.execute('''UPDATE notification_outbox SET lease_until=NULL,lease_token=NULL,available_at=%s,last_error=%s,terminal=%s
-                WHERE id=%s AND lease_token=%s AND delivered_at IS NULL''', (time.time()+delay,type(exc).__name__,terminal,row['id'],row['lease_token']))
+            cur.execute('''UPDATE notification_outbox SET lease_until=NULL,lease_token=NULL,available_at=?,last_error=?,terminal=?
+                WHERE id=? AND lease_token=? AND delivered_at IS NULL''', (time.time()+delay,type(exc).__name__,terminal,row['id'],row['lease_token']))
         report_error('notification_'+row['kind'],exc)
         return
     # If the process crashes here, a retry can duplicate the message. Stable event/order IDs minimize ambiguity.
     with db_conn() as conn, conn.cursor() as cur:
-        cur.execute('''UPDATE notification_outbox SET delivered_at=%s,telegram_message_id=%s,lease_until=NULL,lease_token=NULL,last_error=NULL
-            WHERE id=%s AND lease_token=%s AND delivered_at IS NULL RETURNING alert_sent''',(time.time(),msg.message_id,row['id'],row['lease_token']))
+        cur.execute('''UPDATE notification_outbox SET delivered_at=?,telegram_message_id=?,lease_until=NULL,lease_token=NULL,last_error=NULL
+            WHERE id=? AND lease_token=? AND delivered_at IS NULL RETURNING alert_sent''',(time.time(),msg.message_id,row['id'],row['lease_token']))
         changed=cur.fetchone()
         if changed and changed['alert_sent'] and row['kind'] in ('barista','reminder'):
-            cur.execute("SELECT 1 FROM notification_outbox WHERE group_key=%s AND delivered_at IS NULL AND terminal=FALSE LIMIT 1",(row['group_key'],))
+            cur.execute("SELECT 1 FROM notification_outbox WHERE group_key=? AND delivered_at IS NULL AND terminal=0 LIMIT 1",(row['group_key'],))
             if not cur.fetchone(): admin_notice(cur,'delivery-restored:'+row['group_key'],f"✅ Доставка восстановлена. Заказ {row['order_key']}.",row['order_key'])
     # Clear the old preorder message's ambiguity where it exists. New reminder is still sent for a push notification.
     if row['kind']=='reminder' and row['part']==1:
         try:
             with db_conn() as conn, conn.cursor() as cur:
-                cur.execute("SELECT telegram_message_id,chat_id,body FROM notification_outbox WHERE group_key=%s AND part=1 AND delivered_at IS NOT NULL",('preorder:'+row['order_key'],))
+                cur.execute("SELECT telegram_message_id,chat_id,body FROM notification_outbox WHERE group_key=? AND part=1 AND delivered_at IS NOT NULL",('preorder:'+row['order_key'],))
                 old=cur.fetchone()
             if old:
                 bot.edit_message_text(old['body']+'\n\n➡️ Время приготовления наступило. См. напоминание с тем же номером заказа.',old['chat_id'],old['telegram_message_id'])
@@ -1100,9 +1232,9 @@ def deliver_notification(row):
 def next_notification_wait(cap):
     now=time.time()
     with db_conn() as conn, conn.cursor() as cur:
-        cur.execute("""SELECT min(GREATEST(n.available_at,COALESCE(n.lease_until,0))) AS due
-          FROM notification_outbox n WHERE n.delivered_at IS NULL AND n.terminal=FALSE
-          AND NOT EXISTS (SELECT 1 FROM notification_outbox p WHERE p.group_key=n.group_key AND p.part<n.part AND p.delivered_at IS NULL AND p.terminal=FALSE)""")
+        cur.execute("""SELECT min(MAX(n.available_at,COALESCE(n.lease_until,0))) AS due
+          FROM notification_outbox n WHERE n.delivered_at IS NULL AND n.terminal=0
+          AND NOT EXISTS (SELECT 1 FROM notification_outbox p WHERE p.group_key=n.group_key AND p.part<n.part AND p.delivered_at IS NULL AND p.terminal=0)""")
         due=cur.fetchone()['due']
     return cap if due is None else min(cap,max(1.,due-now))
 
@@ -1122,11 +1254,11 @@ def outbox_loop():
 
 # === STORAGE: exact volume readings supplied by administrator, never inferred from DB size ===
 def meta_read(cur,key,default=None):
-    cur.execute('SELECT value FROM calido_meta WHERE key=%s',(key,)); row=cur.fetchone()
+    cur.execute('SELECT value FROM calido_meta WHERE key=?',(key,)); row=cur.fetchone()
     return row['value'] if row else default
 
 def meta_write(cur,key,value):
-    cur.execute('INSERT INTO calido_meta(key,value) VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',(key,str(value)))
+    cur.execute('INSERT INTO calido_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',(key,str(value)))
 
 # Operational controls are persisted, with a shared lock at invoice creation/pre-checkout.
 OPS_LOCK=614321781
@@ -1190,32 +1322,51 @@ def storage_locked(cur):
 def accepting_orders(cur=None):
     if not ORDERS_ENABLED or DISK_FAULT.is_set(): return False
     if cur is not None:
-        cur.execute('SELECT pg_advisory_xact_lock_shared(614321780)')
         return not storage_locked(cur)
     try:
         with db_conn(http=True) as conn,conn.cursor() as c: return not storage_locked(c)
-    except (Busy,psycopg2.Error,OSError): return False
+    except (Busy,sqlite3.Error,OSError): return False
 
-def wal_size(cur):
-    wal=None; cur.execute('SAVEPOINT wal_read')
+def wal_size(cur=None):
     try:
-        cur.execute("SELECT has_function_privilege(current_user,'pg_catalog.pg_ls_waldir()','EXECUTE') AS allowed")
-        if cur.fetchone()['allowed']:
-            cur.execute('SELECT COALESCE(sum(size),0) AS n FROM pg_ls_waldir()'); wal=int(cur.fetchone()['n'])
-    except psycopg2.Error: cur.execute('ROLLBACK TO SAVEPOINT wal_read')
-    finally: cur.execute('RELEASE SAVEPOINT wal_read')
-    return wal
+        return os.path.getsize(DB_PATH + '-wal')
+    except OSError:
+        return 0
+
+def disk_volume_stats():
+    try:
+        st = os.statvfs(os.path.dirname(os.path.abspath(DB_PATH)))
+        total = st.f_frsize * st.f_blocks
+        avail = st.f_frsize * st.f_bavail
+        used = max(0, total - avail)
+        if total > 0:
+            return {'used': used, 'total': total}
+    except (AttributeError, OSError):
+        pass
+    return None
+
+def table_row_counts(cur):
+    tables = ('orders', 'payments', 'payment_refunds', 'order_events', 'admin_audit', 'sessions', 'notification_outbox', 'technical_errors', 'stop_list', 'calido_meta', 'monitor_alerts')
+    rows = []
+    for t in tables:
+        cur.execute(f'SELECT count(*) AS n FROM {t}')
+        rows.append({'relname': t, 'n': cur.fetchone()['n']})
+    rows.sort(key=lambda r: r['n'], reverse=True)
+    return rows
 
 def storage_report(cur,details=False):
-    cur.execute('SELECT pg_database_size(current_database()) AS n'); size=cur.fetchone()['n']
+    size=db_file_size()
     wal=wal_size(cur)
     sample=storage_sample(cur)
-    text=f'База: {size/1e6:.2f} МБ (не размер тома)\nWAL: '+(f'{wal/1e6:.2f} МБ' if wal is not None else 'нет доступа')
+    disk=disk_volume_stats()
+    text=f'База SQLite ({DB_PATH}): {size/1e6:.2f} МБ\nWAL: {wal/1e6:.2f} МБ'
+    if disk:
+        pct=100*disk['used']/disk['total']
+        text+=f'\nДиск контейнера: {disk["used"]/1e6:.1f}/{disk["total"]/1e6:.1f} МБ ({pct:.1f}%)'
     if sample:
         age=max(0,time.time()-sample['at']); pct=100*sample['used']/sample['total']
-        text+=f'\nТом Railway (ручной замер): {sample["used"]/1e6:.1f}/{sample["total"]/1e6:.1f} МБ ({pct:.1f}%), возраст {age/60:.0f} мин.'
+        text+=f'\nТом (ручной замер): {sample["used"]/1e6:.1f}/{sample["total"]/1e6:.1f} МБ ({pct:.1f}%), возраст {age/60:.0f} мин.'
         if age>STORAGE_FRESH: text+=' — устарел'
-    else: text+='\nТом Railway: нет замера. Проверьте Metrics и введите /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ.'
     text+='\nЗащита хранилища: '+('БЛОКИРОВКА' if storage_locked(cur) else 'не активирована')
     backup=meta_read(cur,'backup_last')
     try:
@@ -1225,27 +1376,24 @@ def storage_report(cur,details=False):
     cleanup=meta_read(cur,'cleanup_last')
     if cleanup: text+='\nПоследняя очистка: '+cleanup
     if details:
-        cur.execute("""SELECT relname,pg_total_relation_size(relid) AS n FROM pg_stat_user_tables ORDER BY n DESC LIMIT 20""")
-        text+='\nТаблицы с индексами:\n'+'\n'.join(f'{r["relname"]}: {r["n"]/1e6:.3f} МБ' for r in cur.fetchall())
+        text+='\nЗаписей в таблицах:\n'+'\n'.join(f'{r["relname"]}: {r["n"]}' for r in table_row_counts(cur))
     return text
 
 def storage_monitor(cur,now):
-    cur.execute('SELECT pg_advisory_xact_lock(614321780)')
-    cur.execute('SELECT pg_database_size(current_database()) AS bytes'); size=cur.fetchone()['bytes']; heartbeat('db_size',size)
+    size=db_file_size(); heartbeat('db_size',size)
     heartbeat('wal_size',wal_size(cur))
-    monitor_condition(cur,'db_size',size>=400*1024*1024,'⚠️ Размер базы превысил 400 МиБ. Проверьте фактический том Railway.','✅ Размер базы ниже порога.',now)
+    monitor_condition(cur,'db_size',size>=400*1024*1024,'⚠️ Размер базы превысил 400 МиБ. Проверьте свободное место на диске.','✅ Размер базы ниже порога.',now)
     if now-float(meta_read(cur,'storage_tables_at','0'))>=86400:
-        cur.execute('SELECT relname,pg_total_relation_size(relid) AS n FROM pg_stat_user_tables ORDER BY n DESC LIMIT 20')
-        meta_write(cur,'storage_tables',json.dumps([dict(r) for r in cur.fetchall()])); meta_write(cur,'storage_tables_at',now)
+        meta_write(cur,'storage_tables',json.dumps(table_row_counts(cur))); meta_write(cur,'storage_tables_at',now)
     if DISK_FAULT.is_set():
-        cur.execute('SELECT pg_advisory_xact_lock(614321780)'); meta_write(cur,'storage_block','1')
+        meta_write(cur,'storage_block','1')
     sample=storage_sample(cur)
     if sample and now-sample['at']<=STORAGE_FRESH:
         pct=100*sample['used']/sample['total']
         if pct>=95:
-            cur.execute('SELECT pg_advisory_xact_lock(614321780)'); meta_write(cur,'storage_block','1')
+            meta_write(cur,'storage_block','1')
         for threshold in (70,85,95):
-            monitor_condition(cur,'volume_'+str(threshold),pct>=threshold,f'⚠️ Том PostgreSQL достиг {threshold}% (ручной замер).',f'✅ Том ниже {threshold}%.',now)
+            monitor_condition(cur,'volume_'+str(threshold),pct>=threshold,f'⚠️ Хранилище достигло {threshold}% (ручной замер).',f'✅ Хранилище ниже {threshold}%.',now)
     monitor_condition(cur,'storage_block',storage_locked(cur),'🚨 Приём новых заказов заблокирован защитой хранилища. /storage','✅ Блокировка хранилища снята администратором.',now)
     try: age=now-json.loads(meta_read(cur,'backup_last','null'))['at']
     except (ValueError,TypeError,KeyError):
@@ -1326,10 +1474,10 @@ def create_session():
     raw=supplied or secrets.token_urlsafe(36); now=time.time(); expires=now+SESSION_MAX
     with db_conn(http=True) as conn, conn.cursor() as cur:
         cur.execute('''INSERT INTO sessions(token_hash,init_hash,chat_id,user_json,created_at,last_seen,expires_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(init_hash) DO NOTHING RETURNING token_hash''',
+            VALUES (?,?,?,?,?,?,?) ON CONFLICT(init_hash) DO NOTHING RETURNING token_hash''',
             (sha(raw),ih,user['id'],Json(user),now,now,now+SESSION_MAX))
         if not cur.fetchone():
-            cur.execute('SELECT * FROM sessions WHERE init_hash=%s FOR UPDATE',(ih,)); old=cur.fetchone()
+            cur.execute('SELECT * FROM sessions WHERE init_hash=?',(ih,)); old=cur.fetchone()
             if not (supplied and old and hmac.compare_digest(old['token_hash'],sha(raw)) and old['chat_id']==user['id'] and not old['revoked'] and old['expires_at']>now and old['last_seen']>now-SESSION_IDLE):
                 raise AuthError('Данные открытия меню уже использованы. Закройте меню и откройте заново.','init_reused')
             expires=old['expires_at']
@@ -1341,7 +1489,7 @@ def create_session():
 def logout_session():
     raw=request.headers.get('X-Calido-Session',''); session_user()
     with db_conn(http=True) as conn, conn.cursor() as cur:
-        cur.execute('UPDATE sessions SET revoked=TRUE WHERE token_hash=%s',(sha(raw),))
+        cur.execute('UPDATE sessions SET revoked=1 WHERE token_hash=?',(sha(raw),))
     return jsonify(ok=True)
 
 def read_json():
@@ -1352,8 +1500,8 @@ def read_json():
 def valid_op(value): return isinstance(value,str) and bool(re.fullmatch(r'[a-zA-Z0-9_-]{20,80}',value))
 
 def lock_user(cur,uid):
-    # PostgreSQL bigint advisory lock namespace separated from the global stoplist key.
-    cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',(f'calido-user:{uid}',))
+    # SQLite transactions are already serialized via _db_lock + BEGIN IMMEDIATE.
+    return None
 
 def order_public(row,include_invoice=False):
     data={k:row.get(k) for k in ('order_key','order_no','status','ready_label','target_hhmm','target_at','total_sum','paid_time','paid_at','ready_at','short_items','created_at','customer_received_at','refund_minor','refund_hold','refund_decision','test_order')}
@@ -1363,7 +1511,7 @@ def order_public(row,include_invoice=False):
     return data
 
 def existing_order(cur,uid,op):
-    cur.execute('SELECT * FROM orders WHERE chat_id=%s AND operation_id=%s FOR UPDATE',(uid,op)); return cur.fetchone()
+    cur.execute('SELECT * FROM orders WHERE chat_id=? AND operation_id=?',(uid,op)); return cur.fetchone()
 
 def order_result(row):
     return jsonify(ok=True,order=order_public(row,True),order_key=row['order_key'],invoice_link=order_public(row,True).get('invoice_link'),total_sum=row['total_sum'],server_time=time.time())
@@ -1383,28 +1531,28 @@ def create_order():
         with db_conn(http=True) as conn,conn.cursor() as cur:
             lock_user(cur,uid)
             row=existing_order(cur,uid,op)
-            cur.execute("SELECT 1 FROM orders WHERE chat_id=%s AND operation_id IS DISTINCT FROM %s AND status='pending' AND invoice_lease>%s LIMIT 1",(uid,op,now))
+            cur.execute("SELECT 1 FROM orders WHERE chat_id=? AND operation_id IS NOT ? AND status='pending' AND invoice_lease>? LIMIT 1",(uid,op,now))
             if cur.fetchone(): return api_error('Другой счёт ещё создаётся. Повторите немного позже.',409,'invoice_creating')
             if row:
                 if row['request_hash']!=fingerprint: raise Conflict('Эта операция уже относится к другой корзине.')
                 if row['status']=='pending' and now-row['created_at']<INVOICE_TTL:
-                    cur.execute('SELECT pg_advisory_xact_lock_shared(%s)',(OPS_LOCK,)); ops=ops_state(cur,now); check_service(ops,row['items_json'])
+                    ops=ops_state(cur,now); check_service(ops,row['items_json'])
                     if adjusted_prep(row['items_json'],ops,row['target_mode'],row['target_hhmm'],now)!=row['prep_minutes']:
-                        cur.execute("UPDATE orders SET status='expired',updated_at=%s WHERE order_key=%s RETURNING *",(now,row['order_key'])); row=cur.fetchone(); order_event(cur,row['order_key'],'pending','expired',uid,'load_changed')
+                        cur.execute("UPDATE orders SET status='expired',updated_at=? WHERE order_key=? RETURNING *",(now,row['order_key'])); row=cur.fetchone(); order_event(cur,row['order_key'],'pending','expired',uid,'load_changed')
                 if row['status']!='pending' or row['invoice_link'] or now-row['created_at']>=INVOICE_TTL:
                     return order_result(row)
                 if not accepting_orders(cur): raise Busy('Приём новых заказов временно приостановлен.')
-                cur.execute("SELECT 1 FROM orders WHERE chat_id=%s AND status='payment_processing' LIMIT 1",(uid,))
+                cur.execute("SELECT 1 FROM orders WHERE chat_id=? AND status='payment_processing' LIMIT 1",(uid,))
                 if cur.fetchone(): return api_error('Предыдущий платёж ещё обрабатывается.',409,'payment_processing')
                 if row.get('invoice_lease') and row['invoice_lease']>now: return api_error('Счёт создаётся. Повторите запрос чуть позже.',409,'invoice_creating')
-                cur.execute('UPDATE orders SET invoice_lease=%s,invoice_claim=%s WHERE order_key=%s',(now+35,claim,row['order_key']))
+                cur.execute('UPDATE orders SET invoice_lease=?,invoice_claim=? WHERE order_key=?',(now+35,claim,row['order_key']))
             else:
                 if not accepting_orders(cur): raise Busy('Приём новых заказов временно приостановлен.')
-                cur.execute("SELECT order_key FROM orders WHERE chat_id=%s AND status='payment_processing' LIMIT 1",(uid,))
+                cur.execute("SELECT order_key FROM orders WHERE chat_id=? AND status='payment_processing' LIMIT 1",(uid,))
                 if cur.fetchone(): return api_error('Предыдущий платёж ещё обрабатывается. Проверьте статус или обратитесь к администратору.',409,'payment_processing')
                 if data.get('catalog_version')!=CATALOG_VERSION: return api_error('Меню изменилось. Проверьте корзину перед оплатой.',409,'catalog_changed')
                 items,total,prep,food=normalize_items(data.get('items'))
-                cur.execute('SELECT pg_advisory_xact_lock_shared(%s)',(OPS_LOCK,)); ops=ops_state(cur,now); check_service(ops,items)
+                ops=ops_state(cur,now); check_service(ops,items)
                 if type(data.get('expected_total')) is not int or data['expected_total']!=total: return api_error('Стоимость изменилась. Проверьте корзину перед оплатой.',409,'catalog_changed')
                 stopped=strict_stoplist(cur,True)
                 for i in items:
@@ -1416,13 +1564,15 @@ def create_order():
                 target,target_at,delayed,label=validate_schedule(data.get('target_hhmm'),mode,prep,food,saratov_now(now))
                 key='o_'+uuid.uuid4().hex; receipt=receipt_text(items,label,total)
                 short=', '.join(f"{i['title']} × {i['count']}" for i in items)
-                cur.execute('''INSERT INTO orders(order_key,chat_id,status,text,structured_receipt,ready_label,target_hhmm,target_at,target_mode,
+                order_no=next_order_no(cur)
+                is_test=uid==ADMIN_ID and ops['test_until']>now
+                staff_chat=ADMIN_ID if is_test else orders_chat()
+                cur.execute('''INSERT INTO orders(order_key,order_no,chat_id,status,text,structured_receipt,ready_label,target_hhmm,target_at,target_mode,
                     prep_minutes,is_delayed,has_food,total_sum,short_items,prod_ids,items_json,operation_id,request_hash,catalog_version,
-                    invoice_lease,invoice_claim,created_at,updated_at)
-                    VALUES (%s,%s,'pending',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
-                    (key,uid,user_label(user)+receipt,receipt,label,target,target_at,mode,prep,delayed,food,total,short,json.dumps([i['prod_id'] for i in items]),Json(items),op,fingerprint,CATALOG_VERSION,now+35,claim,now,now))
-                row=cur.fetchone(); is_test=uid==ADMIN_ID and ops['test_until']>now
-                cur.execute('UPDATE orders SET test_order=%s,staff_chat_id=%s WHERE order_key=%s RETURNING *',(is_test,ADMIN_ID if is_test else orders_chat(),key)); row=cur.fetchone()
+                    invoice_lease,invoice_claim,test_order,staff_chat_id,created_at,updated_at)
+                    VALUES (?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *''',
+                    (key,order_no,uid,user_label(user)+receipt,receipt,label,target,target_at,mode,prep,delayed,food,total,short,json.dumps([i['prod_id'] for i in items]),Json(items),op,fingerprint,CATALOG_VERSION,now+35,claim,is_test,staff_chat,now,now))
+                row=cur.fetchone()
                 order_event(cur,key,None,'pending',uid,'created')
         # Invoice link creation is outside the transaction; retry can create another link with the same payload,
         # but the pre-checkout reservation prevents paying both links.
@@ -1438,15 +1588,15 @@ def create_order():
             return api_error('Не удалось получить счёт. Повторите попытку с той же корзиной.',503,'invoice_unknown')
         with db_conn(http=True) as conn,conn.cursor() as cur:
             lock_user(cur,uid)
-            cur.execute('''UPDATE orders SET invoice_link=%s,invoice_lease=NULL,invoice_claim=NULL,updated_at=%s
-                WHERE order_key=%s AND invoice_claim=%s AND status='pending' RETURNING *''',(link,time.time(),key,claim))
+            cur.execute('''UPDATE orders SET invoice_link=?,invoice_lease=NULL,invoice_claim=NULL,updated_at=?
+                WHERE order_key=? AND invoice_claim=? AND status='pending' RETURNING *''',(link,time.time(),key,claim))
             saved=cur.fetchone()
             if not saved:
-                cur.execute('SELECT * FROM orders WHERE order_key=%s',(key,)); saved=cur.fetchone()
+                cur.execute('SELECT * FROM orders WHERE order_key=?',(key,)); saved=cur.fetchone()
                 if not saved: raise Conflict('Срок действия счёта истёк.')
                 return order_result(saved)
             # Only expire other still-pending invoices after a new link exists. Never expire processing payments.
-            cur.execute("UPDATE orders SET status='expired',updated_at=%s WHERE chat_id=%s AND order_key<>%s AND status='pending' RETURNING order_key",(time.time(),uid,key))
+            cur.execute("UPDATE orders SET status='expired',updated_at=? WHERE chat_id=? AND order_key<>? AND status='pending' RETURNING order_key",(time.time(),uid,key))
             for old in cur.fetchall(): order_event(cur,old['order_key'],'pending','expired',uid,'new_invoice')
             return order_result(saved)
     finally: invoice_slots.release()
@@ -1458,12 +1608,12 @@ def payment_status():
     op=request.args.get('operation_id',''); key=request.args.get('order_key','')
     if not valid_op(op) and not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',key): raise BadRequest('Некорректный идентификатор.')
     with db_conn(http=True) as conn,conn.cursor() as cur:
-        if valid_op(op): cur.execute('SELECT * FROM orders WHERE chat_id=%s AND operation_id=%s',(uid,op))
-        else: cur.execute('SELECT * FROM orders WHERE chat_id=%s AND order_key=%s',(uid,key))
+        if valid_op(op): cur.execute('SELECT * FROM orders WHERE chat_id=? AND operation_id=?',(uid,op))
+        else: cur.execute('SELECT * FROM orders WHERE chat_id=? AND order_key=?',(uid,key))
         row=cur.fetchone()
         reviewed=False
         if row and row['status']=='payment_review':
-            cur.execute("SELECT count(*) AS n,count(*) FILTER (WHERE resolved_at IS NULL) AS unresolved FROM payments WHERE order_key=%s",(row['order_key'],))
+            cur.execute("SELECT count(*) AS n,count(*) FILTER (WHERE resolved_at IS NULL) AS unresolved FROM payments WHERE order_key=?",(row['order_key'],))
             check=cur.fetchone(); reviewed=bool(check['n'] and not check['unresolved'])
     if row and row['status']=='pending' and time.time()-row['created_at']>=INVOICE_TTL:
         result=order_public(row); result['status']='expired'
@@ -1474,9 +1624,9 @@ def payment_status():
 def status_data(uid,now,cur=None):
     if cur is None:
         with db_conn(http=True) as conn,conn.cursor() as c: return status_data(uid,now,c)
-    cur.execute('''SELECT * FROM orders WHERE chat_id=%s AND status IN ('scheduled','cooking','ready')
-        AND customer_received_at IS NULL AND paid_at>%s AND (status<>'ready' OR ready_at>%s OR refund_hold) ORDER BY CASE WHEN COALESCE(refund_decision,'')='cancel' THEN 5 WHEN refund_hold THEN 4 WHEN status='ready' THEN 0 WHEN target_at<%s THEN 1 WHEN status='cooking' THEN 2 ELSE 3 END,COALESCE(target_at,paid_at),order_no LIMIT 100''',(uid,now-43200,now-2700,now)); rows=cur.fetchall(); row=rows[0] if rows else None
-    cur.execute("SELECT order_key,order_no,status,total_sum,operation_id FROM orders WHERE chat_id=%s AND status='payment_processing' ORDER BY processing_at DESC LIMIT 1",(uid,)); processing=cur.fetchone()
+    cur.execute('''SELECT * FROM orders WHERE chat_id=? AND status IN ('scheduled','cooking','ready')
+        AND customer_received_at IS NULL AND paid_at>? AND (status<>'ready' OR ready_at>? OR refund_hold) ORDER BY CASE WHEN COALESCE(refund_decision,'')='cancel' THEN 5 WHEN refund_hold THEN 4 WHEN status='ready' THEN 0 WHEN target_at<? THEN 1 WHEN status='cooking' THEN 2 ELSE 3 END,COALESCE(target_at,paid_at),order_no LIMIT 100''',(uid,now-43200,now-2700,now)); rows=cur.fetchall(); row=rows[0] if rows else None
+    cur.execute("SELECT order_key,order_no,status,total_sum,operation_id FROM orders WHERE chat_id=? AND status='payment_processing' ORDER BY processing_at DESC LIMIT 1",(uid,)); processing=cur.fetchone()
     return dict(active_order=order_public(row) if row else None,active_orders=[order_public(o) for o in rows],processing=dict(processing) if processing else None)
 
 @app.route('/order_status',methods=['GET'])
@@ -1513,14 +1663,14 @@ def order_received():
     if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',key): raise BadRequest('Некорректный идентификатор заказа.')
     now=time.time()
     with db_conn(http=True) as conn,conn.cursor() as cur:
-        cur.execute('SELECT order_key,status,paid_at,customer_received_at,refund_hold,refund_decision FROM orders WHERE order_key=%s AND chat_id=%s FOR UPDATE',(key,uid))
+        cur.execute('SELECT order_key,status,paid_at,customer_received_at,refund_hold,refund_decision FROM orders WHERE order_key=? AND chat_id=?',(key,uid))
         o=cur.fetchone()
         if not o: return api_error('Заказ не найден.',404,'not_found')
         if o['paid_at'] is None or o['status'] not in ('cooking','ready') or o['refund_hold'] or o['refund_decision']=='cancel':
             raise Conflict('Подтвердить получение этого заказа пока нельзя.')
         received=o['customer_received_at']
         if received is None:
-            cur.execute('UPDATE orders SET customer_received_at=%s WHERE order_key=%s AND chat_id=%s',(now,key,uid))
+            cur.execute('UPDATE orders SET customer_received_at=? WHERE order_key=? AND chat_id=?',(now,key,uid))
             order_event(cur,key,o['status'],o['status'],uid,'customer_received')
             received=now
     return jsonify(ok=True,order_key=key,customer_received_at=received,server_time=now)
@@ -1541,7 +1691,7 @@ def checkout(query):
         uid=query.from_user.id; key=query.invoice_payload
         with db_conn() as conn,conn.cursor() as cur:
             lock_user(cur,uid)
-            cur.execute('SELECT * FROM orders WHERE order_key=%s FOR UPDATE',(key,)); o=cur.fetchone()
+            cur.execute('SELECT * FROM orders WHERE order_key=?',(key,)); o=cur.fetchone()
             if not o or o['chat_id']!=uid: raise BadRequest('Заказ не найден или предназначен другому пользователю.')
             if query.currency!='RUB' or query.total_amount!=o['total_sum']*100: raise BadRequest('Сумма или валюта счёта не совпадает.')
             if o['status']=='payment_processing' and o['precheckout_id']==query.id:
@@ -1549,7 +1699,7 @@ def checkout(query):
             else:
                 if not accepting_orders(cur): raise BadRequest('Приём новых заказов временно приостановлен.')
                 if o['status']!='pending' or now-o['created_at']>=INVOICE_TTL: raise BadRequest('Счёт устарел или уже обрабатывается. Оформите заказ заново.')
-                cur.execute("SELECT 1 FROM orders WHERE chat_id=%s AND status='payment_processing' AND order_key<>%s LIMIT 1",(uid,key))
+                cur.execute("SELECT 1 FROM orders WHERE chat_id=? AND status='payment_processing' AND order_key<>? LIMIT 1",(uid,key))
                 if cur.fetchone(): raise BadRequest('Предыдущий платёж ещё обрабатывается.')
                 ids=json.loads(o['prod_ids'] or '[]')
                 if not isinstance(ids,list) or not ids or any(not isinstance(x,str) or x not in MENU_CATALOG for x in ids): raise BadRequest('Состав заказа устарел.')
@@ -1558,14 +1708,14 @@ def checkout(query):
                     if pid in stopped: raise BadRequest('К сожалению, «'+MENU_CATALOG[pid]['title']+'» сейчас отсутствует.')
                 dt=saratov_now(now)
                 if o.get('target_at') and saratov_now(o['target_at']).date()!=dt.date(): raise BadRequest('Счёт относится к другому дню.')
-                cur.execute('SELECT pg_advisory_xact_lock_shared(%s)',(OPS_LOCK,)); ops=ops_state(cur,now); check_service(ops,o['items_json'])
+                ops=ops_state(cur,now); check_service(ops,o['items_json'])
                 current_prep=adjusted_prep(o['items_json'],ops,o['target_mode'],o['target_hhmm'],now)
                 if current_prep!=o['prep_minutes']: raise BadRequest('Время приготовления изменилось. Обновите корзину и оформите новый счёт.')
                 target,ts,delayed,label=validate_schedule(o['target_hhmm'],o['target_mode'],o['prep_minutes'],o['has_food'],dt)
                 receipt=receipt_text(o['items_json'],label,o['total_sum'])
                 prefix=o['text'].split(o['structured_receipt'],1)[0] if o['structured_receipt'] else ''
-                cur.execute('''UPDATE orders SET status='payment_processing',processing_at=%s,precheckout_id=%s,target_hhmm=%s,target_at=%s,
-                    ready_label=%s,is_delayed=%s,structured_receipt=%s,text=%s,updated_at=%s WHERE order_key=%s''',
+                cur.execute('''UPDATE orders SET status='payment_processing',processing_at=?,precheckout_id=?,target_hhmm=?,target_at=?,
+                    ready_label=?,is_delayed=?,structured_receipt=?,text=?,updated_at=? WHERE order_key=?''',
                     (now,query.id,target,ts,label,delayed,receipt,prefix+receipt,now,key))
                 order_event(cur,key,'pending','payment_processing',uid,'pre_checkout')
                 ok=True
@@ -1588,10 +1738,8 @@ def record_successful_payment(message):
     dt=saratov_now(paid_ts)
     if not tg_id and not provider_id: raise RuntimeError('Payment without identifier')
     with db_conn() as conn,conn.cursor() as cur:
-        # A global payment lock covers the uncommon overlap between reconciliation and Telegram.
-        cur.execute('SELECT pg_advisory_xact_lock(614321773)')
         lock_user(cur,uid)
-        cur.execute('SELECT * FROM payments WHERE (telegram_charge_id=%s AND %s IS NOT NULL) OR (provider_charge_id=%s AND %s IS NOT NULL) FOR UPDATE',(tg_id,tg_id,provider_id,provider_id))
+        cur.execute('SELECT * FROM payments WHERE (telegram_charge_id=? AND ? IS NOT NULL) OR (provider_charge_id=? AND ? IS NOT NULL)',(tg_id,tg_id,provider_id,provider_id))
         matches=cur.fetchall()
         if len(matches)>1:
             for m in matches: payment_problem(cur,m['id'],key,'conflicting_payment_identifiers',amount)
@@ -1600,10 +1748,10 @@ def record_successful_payment(message):
         if existing and existing['telegram_charge_id']:
             if (existing['telegram_charge_id']==tg_id and existing['provider_charge_id'] in (None,provider_id) and existing['order_key']==key and existing['amount_minor']==amount and existing['currency']==currency and existing['chat_id']==uid):
                 if provider_id and existing['provider_charge_id'] is None:
-                    cur.execute('UPDATE payments SET provider_charge_id=%s WHERE id=%s',(provider_id,existing['id']))
+                    cur.execute('UPDATE payments SET provider_charge_id=? WHERE id=?',(provider_id,existing['id']))
                 return
             payment_problem(cur,existing['id'],key,'conflicting_duplicate_event',amount); return
-        cur.execute('SELECT * FROM orders WHERE order_key=%s FOR UPDATE',(key,)); o=cur.fetchone()
+        cur.execute('SELECT * FROM orders WHERE order_key=?',(key,)); o=cur.fetchone()
         issue=None
         if not o: issue='order_not_found'
         elif o['chat_id']!=uid: issue='payer_mismatch'
@@ -1612,15 +1760,15 @@ def record_successful_payment(message):
         elif o['status']!='payment_processing': issue='payment_without_active_reservation'
         if existing and (existing['amount_minor']!=amount or existing['currency']!=currency): issue='provider_event_mismatch'
         if existing:
-            cur.execute('''UPDATE payments SET order_key=%s,chat_id=%s,telegram_charge_id=%s,amount_minor=%s,currency=%s,paid_at=%s,
-                source='telegram+yookassa',status=%s,issue=%s WHERE id=%s RETURNING id''',(key,uid,tg_id,amount,currency,paid_ts,'review' if issue else 'accepted',issue,existing['id']))
+            cur.execute('''UPDATE payments SET order_key=?,chat_id=?,telegram_charge_id=?,amount_minor=?,currency=?,paid_at=?,
+                source='telegram+yookassa',status=?,issue=? WHERE id=? RETURNING id''',(key,uid,tg_id,amount,currency,paid_ts,'review' if issue else 'accepted',issue,existing['id']))
         else:
             cur.execute('''INSERT INTO payments(order_key,chat_id,telegram_charge_id,provider_charge_id,amount_minor,currency,paid_at,source,status,issue)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,'telegram',%s,%s) RETURNING id''',(key,uid,tg_id,provider_id,amount,currency,paid_ts,'review' if issue else 'accepted',issue))
+                VALUES (?,?,?,?,?,?,?,'telegram',?,?) RETURNING id''',(key,uid,tg_id,provider_id,amount,currency,paid_ts,'review' if issue else 'accepted',issue))
         payment_id=cur.fetchone()['id']
         if issue:
             if o and o['paid_at'] is None and o['chat_id']==uid:
-                cur.execute("UPDATE orders SET status='payment_review',issue=%s,updated_at=%s WHERE order_key=%s",(issue,now,key))
+                cur.execute("UPDATE orders SET status='payment_review',issue=?,updated_at=? WHERE order_key=?",(issue,now,key))
                 order_event(cur,key,o['status'],'payment_review',uid,issue)
             payment_problem(cur,payment_id,key,issue,amount)
             enqueue(cur,f'client-review:{payment_id}',uid,'client','⚠️ Платёж получен, но заказ требует проверки. Пожалуйста, не оплачивайте его повторно. Администратор уведомлён.',key)
@@ -1629,8 +1777,8 @@ def record_successful_payment(message):
         target=o.get('target_at'); remind=(target-o['prep_minutes']*60) if target else None
         scheduled=bool(o['is_delayed'] and remind and remind-now>300)
         status='scheduled' if scheduled else 'cooking'
-        cur.execute('''UPDATE orders SET status=%s,paid_at=%s,paid_time=%s,remind_at=%s,payment_charge_id=%s,provider_charge_id=%s,
-            updated_at=%s,issue=NULL WHERE order_key=%s''',(status,paid_ts,dt.strftime('%H:%M'),remind if scheduled else None,tg_id,provider_id,now,key))
+        cur.execute('''UPDATE orders SET status=?,paid_at=?,paid_time=?,remind_at=?,payment_charge_id=?,provider_charge_id=?,
+            updated_at=?,issue=NULL WHERE order_key=?''',(status,paid_ts,dt.strftime('%H:%M'),remind if scheduled else None,tg_id,provider_id,now,key))
         order_event(cur,key,o['status'],status,uid,'payment_confirmed')
         order_no=o['order_no']; header=f'Заказ №{order_no}\n🕒 Оплачено в {dt.strftime("%H:%M")} ({o["total_sum"]} ₽)\n\n'
         if scheduled:
@@ -1651,12 +1799,17 @@ def record_successful_payment(message):
 # === ПРЕДЗАКАЗЫ И ОЧИСТКА ===
 def overdue_alerts(cur,now):
     cur.execute("""SELECT * FROM orders o WHERE o.status IN ('scheduled','cooking') AND o.paid_at IS NOT NULL AND o.customer_received_at IS NULL
-        AND o.refund_hold=FALSE AND COALESCE(o.refund_decision,'')<>'cancel' AND o.target_at<=%s AND o.target_at>%s
-        AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.event_key='late:'||o.order_key||':'||CASE WHEN o.target_at<=%s THEN '30' WHEN o.target_at<=%s THEN '15' ELSE '5' END||':1')
-        ORDER BY o.target_at LIMIT 50 FOR UPDATE OF o SKIP LOCKED""",(now-300,now-43200,now-1800,now-900))
+        AND o.refund_hold=0 AND COALESCE(o.refund_decision,'')<>'cancel' AND o.target_at<=? AND o.target_at>?
+        AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.event_key='late:'||o.order_key||':'||CASE WHEN o.target_at<=? THEN '30' WHEN o.target_at<=? THEN '15' ELSE '5' END||':1')
+        ORDER BY o.target_at LIMIT 50""",(now-300,now-43200,now-1800,now-900))
     for o in cur.fetchall():
         mins=int((now-o['target_at'])//60); stage=30 if mins>=30 else 15 if mins>=15 else 5
-        key=o['order_key']; cur.execute("UPDATE notification_outbox SET terminal=TRUE WHERE order_key=%s AND group_key=ANY(%s) AND delivered_at IS NULL AND lease_token IS NULL",(key,[f'late:{key}:{x}' for x in (5,15,30) if x<stage])); text=order_test_prefix(o)+f'⚠️ Заказ №{o["order_no"]} задержан на {mins} мин. Проверьте готовность.'
+        key=o['order_key']
+        prev_groups=[f'late:{key}:{x}' for x in (5,15,30) if x<stage]
+        if prev_groups:
+            ph=','.join('?'*len(prev_groups))
+            cur.execute(f"UPDATE notification_outbox SET terminal=1 WHERE order_key=? AND group_key IN ({ph}) AND delivered_at IS NULL AND lease_token IS NULL",(key,*prev_groups))
+        text=order_test_prefix(o)+f'⚠️ Заказ №{o["order_no"]} задержан на {mins} мин. Проверьте готовность.'
         enqueue(cur,f'late:{key}:{stage}',ADMIN_ID if stage==30 else order_staff_chat(o),'admin' if stage==30 else 'barista',text,key)
 
 def scheduler_loop():
@@ -1666,27 +1819,30 @@ def scheduler_loop():
         try:
             now=time.time(); heartbeat('scheduler')
             with db_conn() as conn,conn.cursor() as cur:
-                cur.execute("SELECT * FROM orders WHERE status='scheduled' AND refund_hold=FALSE AND COALESCE(refund_decision,'')<>'cancel' AND remind_at<=%s ORDER BY remind_at FOR UPDATE SKIP LOCKED LIMIT 20",(now,))
+                cur.execute("SELECT * FROM orders WHERE status='scheduled' AND refund_hold=0 AND COALESCE(refund_decision,'')<>'cancel' AND remind_at<=? ORDER BY remind_at LIMIT 20",(now,))
                 for o in cur.fetchall():
                     key=o['order_key']; delay=max(0,int((now-o['remind_at'])/60)); target=o.get('target_at')
                     text=f'⏰🔥 ПОРА ГОТОВИТЬ ПРЕДЗАКАЗ К {o["target_hhmm"]}!\nЗаказ №{o["order_no"]}\nОплачено онлайн: {o["total_sum"]} ₽\n'
                     if delay>=2: text+=f'⚠️ Напоминание задержалось на {delay} мин.\n'
                     if target and now>=target: text+='⚠️ Плановое время выдачи уже прошло!\n'
                     text+='\n'+order_text(o)
-                    cur.execute("UPDATE notification_outbox SET terminal=TRUE WHERE group_key=%s AND delivered_at IS NULL AND (lease_until IS NULL OR lease_until<%s)",('preorder:'+key,now))
+                    cur.execute("UPDATE notification_outbox SET terminal=1 WHERE group_key=? AND delivered_at IS NULL AND (lease_until IS NULL OR lease_until<?)",('preorder:'+key,now))
                     enqueue(cur,'reminder:'+key,order_staff_chat(o),'reminder',order_test_prefix(o)+text,key,True)
-                    cur.execute("UPDATE orders SET status='cooking',remind_at=NULL,updated_at=%s WHERE order_key=%s",(now,key)); order_event(cur,key,'scheduled','cooking',None,'reminder_queued')
+                    cur.execute("UPDATE orders SET status='cooking',remind_at=NULL,updated_at=? WHERE order_key=?",(now,key)); order_event(cur,key,'scheduled','cooking',None,'reminder_queued')
                 if now-last_cleanup>=30:
                     overdue_alerts(cur,now)
-                    cur.execute("UPDATE orders SET status='expired',updated_at=%s WHERE status='pending' AND created_at<%s RETURNING order_key",(now,now-INVOICE_TTL))
+                    cur.execute("UPDATE orders SET status='expired',updated_at=? WHERE status='pending' AND created_at<? RETURNING order_key",(now,now-INVOICE_TTL))
                     for o in cur.fetchall(): order_event(cur,o['order_key'],'pending','expired',None,'invoice_expired')
                     # No deletion of a reserved payment, a legacy uncertainty, or a confirmed payment.
-                    cur.execute("""WITH removed AS (DELETE FROM orders WHERE status IN ('pending','expired') AND processing_at IS NULL
-                        AND paid_at IS NULL AND created_at<%s RETURNING order_key)
-                        DELETE FROM order_events WHERE order_key IN (SELECT order_key FROM removed)""",(now-UNPAID_RETENTION,))
-                    cur.execute('DELETE FROM sessions WHERE expires_at<%s',(now,))
+                    cur.execute("SELECT order_key FROM orders WHERE status IN ('pending','expired') AND processing_at IS NULL AND paid_at IS NULL AND created_at<?",(now-UNPAID_RETENTION,))
+                    removed_keys=[r['order_key'] for r in cur.fetchall()]
+                    if removed_keys:
+                        ph=','.join('?'*len(removed_keys))
+                        cur.execute(f"DELETE FROM order_events WHERE order_key IN ({ph})",removed_keys)
+                        cur.execute(f"DELETE FROM orders WHERE order_key IN ({ph})",removed_keys)
+                    cur.execute('DELETE FROM sessions WHERE expires_at<?',(now,))
                     # Retain hashes until the session expiration (prevents replay); old technical traces have separate retention.
-                cur.execute("SELECT min(remind_at) AS due FROM orders WHERE status='scheduled' AND refund_hold=FALSE AND COALESCE(refund_decision,'')<>'cancel'"); due=cur.fetchone()['due']
+                cur.execute("SELECT min(remind_at) AS due FROM orders WHERE status='scheduled' AND refund_hold=0 AND COALESCE(refund_decision,'')<>'cancel'"); due=cur.fetchone()['due']
             if now-last_cleanup>=30: last_cleanup=now
             wait=min(SCHEDULER_IDLE,max(.15,last_cleanup+30-time.time()))
             if due is not None:
@@ -1741,19 +1897,19 @@ def provider_id_valid(value): return isinstance(value,str) and bool(re.fullmatch
 
 def apply_order_refund(cur,payment):
     if not payment or payment['status']!='accepted' or not payment['telegram_charge_id'] or not payment['order_key'] or payment['currency']!='RUB': return
-    cur.execute("SELECT COALESCE(SUM(amount_minor),0) AS n FROM payment_refunds WHERE provider_charge_id=%s AND currency=%s AND status='succeeded'",(payment['provider_charge_id'],payment['currency']))
+    cur.execute("SELECT COALESCE(SUM(amount_minor),0) AS n FROM payment_refunds WHERE provider_charge_id=? AND currency=? AND status='succeeded'",(payment['provider_charge_id'],payment['currency']))
     amount=int(cur.fetchone()['n'])
     if amount<=0: return
     if amount>payment['amount_minor']:
         admin_notice(cur,'refund-excess:'+str(payment['id']),'⚠️ Сумма возвратов превышает подтверждённый платёж. Нужна ручная проверка.',payment['order_key']); return
-    cur.execute('SELECT * FROM orders WHERE order_key=%s FOR UPDATE',(payment['order_key'],)); o=cur.fetchone()
+    cur.execute('SELECT * FROM orders WHERE order_key=?',(payment['order_key'],)); o=cur.fetchone()
     if not o or o['paid_at'] is None or o['chat_id']!=payment['chat_id'] or payment['amount_minor']!=o['total_sum']*100: return
     if amount<=o['refund_minor']: return
     full=amount>=payment['amount_minor']; hold=full and o['customer_received_at'] is None and o['status'] in ('scheduled','cooking','ready') and o['refund_decision'] is None
-    cur.execute('UPDATE orders SET refund_minor=%s,refund_hold=refund_hold OR %s WHERE order_key=%s',(amount,hold,o['order_key']))
+    cur.execute('UPDATE orders SET refund_minor=?,refund_hold=(refund_hold OR ?) WHERE order_key=?',(amount,hold,o['order_key']))
     key=o['order_key']; label=f'Заказ №{o["order_no"]}'; amount_text=format_money(amount,'RUB')
     if hold:
-        cur.execute("UPDATE notification_outbox SET terminal=TRUE WHERE order_key=%s AND kind IN ('barista','reminder') AND delivered_at IS NULL AND lease_token IS NULL",(key,))
+        cur.execute("UPDATE notification_outbox SET terminal=1 WHERE order_key=? AND kind IN ('barista','reminder') AND delivered_at IS NULL AND lease_token IS NULL",(key,))
         admin_notice(cur,'refund-hold:'+key,f'⚠️ {label}: полный возврат {amount_text}. Подготовка приостановлена. /refund_decision {o["order_no"]} cancel или continue',key)
         enqueue(cur,'refund-hold-staff:'+key,order_staff_chat(o),'barista',order_test_prefix(o)+f'🛑 {label}: полный возврат. Прекратите приготовление до решения администратора.',key)
         enqueue(cur,'refund-hold-client:'+key,o['chat_id'],'client',f'{label}: полный возврат подтверждён. Уточните дальнейшие действия у администратора.',key)
@@ -1770,21 +1926,20 @@ def reconcile_payment(p):
         refunded,rc=minor_amount(p['refunded_amount'])
         if rc!=currency: refunded=0
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT pg_advisory_xact_lock(614321773)')
-        cur.execute('SELECT * FROM payments WHERE provider_charge_id=%s FOR UPDATE',(pid,)); existing=cur.fetchone()
+        cur.execute('SELECT * FROM payments WHERE provider_charge_id=?',(pid,)); existing=cur.fetchone()
         if existing:
             issue=existing['issue']; new_status=existing['status']
             if existing['amount_minor']!=amount or existing['currency']!=currency or (existing['telegram_charge_id'] and status!='succeeded'):
                 issue='provider_status_or_amount_mismatch'; new_status='review'
                 payment_problem(cur,existing['id'],existing['order_key'],issue,amount)
             # Never mark an order fulfilled/cancelled based on an unverified association.
-            cur.execute('''UPDATE payments SET provider_status=%s,refunded_minor=GREATEST(refunded_minor,%s),checked_at=%s,status=%s,issue=%s WHERE id=%s''',
+            cur.execute('''UPDATE payments SET provider_status=?,refunded_minor=MAX(refunded_minor,?),checked_at=?,status=?,issue=? WHERE id=?''',
                         (status,refunded,now,new_status,issue,existing['id']))
-            cur.execute('SELECT * FROM payments WHERE id=%s',(existing['id'],)); apply_order_refund(cur,cur.fetchone())
+            cur.execute('SELECT * FROM payments WHERE id=?',(existing['id'],)); apply_order_refund(cur,cur.fetchone())
         elif status=='succeeded':
             # This merchant can contain unrelated payments. No guessing by sum/time/description.
             cur.execute('''INSERT INTO payments(provider_charge_id,amount_minor,currency,paid_at,source,status,issue,provider_status,refunded_minor,checked_at)
-                VALUES (%s,%s,%s,%s,'yookassa','unmatched','no_verified_order_link',%s,%s,%s) RETURNING id''',(pid,amount,currency,paid_at,status,refunded,now))
+                VALUES (?,?,?,?,'yookassa','unmatched','no_verified_order_link',?,?,?) RETURNING id''',(pid,amount,currency,paid_at,status,refunded,now))
             ident=cur.fetchone()['id']
             # Allow the Telegram event a short grace period before the unmatched warning.
             # The monitor only alerts when the row is still unmatched after that period.
@@ -1794,24 +1949,23 @@ def reconcile_refund(r):
     if not provider_id_valid(rid) or not provider_id_valid(pid) or status not in ('pending','succeeded','canceled'): return
     amount,currency=minor_amount(r['amount']); when=parse_provider_time(r.get('created_at'))
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT pg_advisory_xact_lock(614321773)')
         cur.execute('''INSERT INTO payment_refunds(refund_id,provider_charge_id,amount_minor,currency,status,created_at)
-            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(refund_id) DO UPDATE SET status=EXCLUDED.status
+            VALUES (?,?,?,?,?,?) ON CONFLICT(refund_id) DO UPDATE SET status=EXCLUDED.status
             WHERE payment_refunds.provider_charge_id=EXCLUDED.provider_charge_id AND payment_refunds.amount_minor=EXCLUDED.amount_minor
             AND payment_refunds.currency=EXCLUDED.currency AND (payment_refunds.status<>'succeeded' OR EXCLUDED.status='succeeded')
             RETURNING refund_id''',(rid,pid,amount,currency,status,when))
         if not cur.fetchone(): return
         if status=='succeeded':
-            cur.execute('''UPDATE payments p SET refunded_minor=GREATEST(p.refunded_minor,COALESCE((SELECT SUM(r.amount_minor) FROM payment_refunds r
-                 WHERE r.provider_charge_id=p.provider_charge_id AND r.currency=p.currency AND r.status='succeeded'),0))
-                 WHERE p.provider_charge_id=%s AND p.currency=%s RETURNING *''',(pid,currency))
+            cur.execute('''UPDATE payments SET refunded_minor=MAX(refunded_minor,COALESCE((SELECT SUM(r.amount_minor) FROM payment_refunds r
+                 WHERE r.provider_charge_id=payments.provider_charge_id AND r.currency=payments.currency AND r.status='succeeded'),0))
+                 WHERE provider_charge_id=? AND currency=? RETURNING *''',(pid,currency))
             p=cur.fetchone()
             if p: apply_order_refund(cur,p); admin_notice(cur,'refund:'+rid,f'↩️ ЮKassa подтвердила возврат {amount/100:.2f} {currency}. Заказ {p["order_key"] or "не сопоставлен"}.',p['order_key'])
 
 def scan_provider_collection(path,meta_key,handler):
     now=time.time()
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT value FROM calido_meta WHERE key=%s',(meta_key,)); row=cur.fetchone()
+        cur.execute('SELECT value FROM calido_meta WHERE key=?',(meta_key,)); row=cur.fetchone()
         cur.execute("SELECT value FROM calido_meta WHERE key='v2_migrated'"); deployed=cur.fetchone()
     baseline=float(deployed['value']) if deployed else STARTED
     since=float(row['value']) if row else baseline-3600
@@ -1839,7 +1993,7 @@ def scan_provider_collection(path,meta_key,handler):
         visited.add(cursor)
     else: raise Busy('Provider pagination limit; checkpoint not advanced')
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('INSERT INTO calido_meta(key,value) VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',(meta_key,str(now)))
+        cur.execute('INSERT INTO calido_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',(meta_key,str(now)))
 
 def reconcile_once():
     if not provider_enabled(): heartbeat('reconcile_ok',False); return False
@@ -1850,7 +2004,7 @@ def reconcile_once():
         # Recheck known provider IDs directly, including older transactions that may have changed.
         with db_conn() as conn,conn.cursor() as cur:
             cur.execute('''SELECT provider_charge_id FROM payments WHERE provider_charge_id IS NOT NULL AND
-               (checked_at IS NULL OR checked_at<%s) AND (paid_at>%s OR status IN ('review','unmatched'))
+               (checked_at IS NULL OR checked_at<?) AND (paid_at>? OR status IN ('review','unmatched'))
                ORDER BY checked_at NULLS FIRST LIMIT 10''',(time.time()-86400,time.time()-7*86400))
             ids=[r['provider_charge_id'] for r in cur.fetchall()]
         for pid in ids:
@@ -1868,15 +2022,14 @@ def reconcile_loop():
 
 # === МОНИТОРИНГ ===
 def monitor_condition(cur,key,active,problem,recovery,now):
-    # Create the state row first so concurrent deployments serialize even the first warning.
-    cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (%s,FALSE,0) ON CONFLICT(key) DO NOTHING',(key,))
-    cur.execute('SELECT active,last_alert FROM monitor_alerts WHERE key=%s FOR UPDATE',(key,)); old=cur.fetchone()
+    cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (?,0,0) ON CONFLICT(key) DO NOTHING',(key,))
+    cur.execute('SELECT active,last_alert FROM monitor_alerts WHERE key=?',(key,)); old=cur.fetchone()
     if active and (not old or not old['active'] or now-old['last_alert']>=SYSTEM_ALERT_INTERVAL):
         admin_notice(cur,f'monitor:{key}:{uuid.uuid4().hex}',problem)
-        cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (%s,TRUE,%s) ON CONFLICT(key) DO UPDATE SET active=TRUE,last_alert=EXCLUDED.last_alert',(key,now))
+        cur.execute('INSERT INTO monitor_alerts(key,active,last_alert) VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET active=1,last_alert=EXCLUDED.last_alert',(key,now))
     elif not active and old and old['active']:
         admin_notice(cur,f'recovered:{key}:{uuid.uuid4().hex}',recovery)
-        cur.execute('UPDATE monitor_alerts SET active=FALSE,last_alert=%s WHERE key=%s',(now,key))
+        cur.execute('UPDATE monitor_alerts SET active=0,last_alert=? WHERE key=?',(now,key))
 
 # Direct, rate-limited fallback when PostgreSQL itself is unavailable.
 last_db_alert=0.
@@ -1888,18 +2041,20 @@ def cleanup_due(now,last):
 
 def cleanup_batch(now):
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT pg_try_advisory_xact_lock(614321779) AS ok')
-        if not cur.fetchone()['ok']: return
         due,day=cleanup_due(now,meta_read(cur,'cleanup_day'))
         if not due: return
-        cur.execute("""WITH chosen AS (SELECT n.id FROM notification_outbox n
+        cur.execute("""SELECT n.id FROM notification_outbox n
           LEFT JOIN orders o ON o.order_key=n.order_key
-          WHERE n.delivered_at<%s AND n.body<>'' AND ((n.order_key IS NULL AND n.kind='admin' AND (n.group_key LIKE 'monitor:%%' OR n.group_key LIKE 'recovered:%%')) OR
-             (n.kind IN ('client','barista','reminder') AND o.status='ready' AND o.ready_at<%s AND NOT EXISTS
+          WHERE n.delivered_at<? AND n.body<>'' AND ((n.order_key IS NULL AND n.kind='admin' AND (n.group_key LIKE 'monitor:%' OR n.group_key LIKE 'recovered:%')) OR
+             (n.kind IN ('client','barista','reminder') AND o.status='ready' AND o.ready_at<? AND NOT EXISTS
                (SELECT 1 FROM payments p WHERE p.order_key=o.order_key AND p.status IN ('review','unmatched') AND p.resolved_at IS NULL)))
-          ORDER BY n.id LIMIT 100 FOR UPDATE OF n SKIP LOCKED)
-          UPDATE notification_outbox n SET body='', last_error=NULL FROM chosen WHERE n.id=chosen.id""",(now-30*86400,now-30*86400))
-        count=cur.rowcount
+          ORDER BY n.id LIMIT 100""",(now-30*86400,now-30*86400))
+        chosen_ids=[r['id'] for r in cur.fetchall()]
+        count=0
+        if chosen_ids:
+            ph=','.join('?'*len(chosen_ids))
+            cur.execute(f"UPDATE notification_outbox SET body='', last_error=NULL WHERE id IN ({ph})",chosen_ids)
+            count=cur.rowcount
         total=int(meta_read(cur,'cleanup_count','0'))+count
         meta_write(cur,'cleanup_count',total)
         if count<100:
@@ -1927,22 +2082,22 @@ def monitor_loop():
                 if provider_healthy or now-STARTED>420:
                     monitor_condition(cur,'yookassa',not provider_healthy,
                                       '⚠️ Сверка ЮKassa недоступна. Проверьте ключи и подключение. Нужна ручная сверка.', '✅ Сверка ЮKassa восстановлена.',now)
-                cur.execute('''SELECT * FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE AND alert_sent=FALSE
-                    AND kind IN ('barista','reminder') AND created_at<%s ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED''',(now-120,))
+                cur.execute('''SELECT * FROM notification_outbox WHERE delivered_at IS NULL AND terminal=0 AND alert_sent=0
+                    AND kind IN ('barista','reminder') AND created_at<? ORDER BY id LIMIT 20''',(now-120,))
                 for row in cur.fetchall():
-                    cur.execute('UPDATE notification_outbox SET alert_sent=TRUE WHERE id=%s',(row['id'],))
+                    cur.execute('UPDATE notification_outbox SET alert_sent=1 WHERE id=?',(row['id'],))
                     admin_notice(cur,'delivery-delayed:'+row['group_key'],f"🚨 Уведомление бариста задержано более 2 минут. Заказ {row['order_key']}. Попыток: {row['attempts']}. Заказ сохранён.",row['order_key'])
-                cur.execute("SELECT id,order_key,amount_minor,provider_charge_id FROM payments WHERE status='unmatched' AND paid_at<%s AND resolved_at IS NULL ORDER BY id LIMIT 100",(now-120,))
+                cur.execute("SELECT id,order_key,amount_minor,provider_charge_id FROM payments WHERE status='unmatched' AND paid_at<? AND resolved_at IS NULL ORDER BY id LIMIT 100",(now-120,))
                 for p in cur.fetchall(): payment_problem(cur,p['id'],p['order_key'],'ЮKassa: платёж без подтверждённой привязки; ID '+p['provider_charge_id'],p['amount_minor'])
-                cur.execute("SELECT order_key,order_no FROM orders WHERE status='payment_processing' AND processing_at<%s ORDER BY processing_at LIMIT 50",(now-900,))
+                cur.execute("SELECT order_key,order_no FROM orders WHERE status='payment_processing' AND processing_at<? ORDER BY processing_at LIMIT 50",(now-900,))
                 for o in cur.fetchall(): admin_notice(cur,'processing-stuck:'+o['order_key'],f'⚠️ Заказ №{o["order_no"]}: платёж обрабатывается более 15 минут. Проверьте ЮKassa. Не освобождайте до проверки. Ключ: {o["order_key"]}.',o['order_key'])
                 # Stale/unknown legacy rows are kept until verified, instead of deleting a possible paid order.
                 cur.execute("SELECT count(*) AS n FROM orders WHERE status='payment_review' AND issue='legacy_unverified'"); n=cur.fetchone()['n']
                 if n: admin_notice(cur,'legacy-review',f'⚠️ Старые счета до миграции: {n} требуют проверки. Команда /payment_issues.')
                 with err_lock: batch=list(errors); errors.clear()
-                if batch: cur.executemany('INSERT INTO technical_errors(created_at,area,kind) VALUES (%s,%s,%s)',batch)
-                cur.execute('DELETE FROM technical_errors WHERE created_at<%s',(now-7*86400,))
-                cur.execute('DELETE FROM technical_errors WHERE id IN (SELECT id FROM technical_errors ORDER BY id DESC OFFSET 1000)')
+                if batch: cur.executemany('INSERT INTO technical_errors(created_at,area,kind) VALUES (?,?,?)',batch)
+                cur.execute('DELETE FROM technical_errors WHERE created_at<?',(now-7*86400,))
+                cur.execute('DELETE FROM technical_errors WHERE id IN (SELECT id FROM technical_errors ORDER BY id DESC LIMIT -1 OFFSET 1000)')
             if now-last_size>=3600 or DISK_FAULT.is_set():
                 with db_conn() as conn,conn.cursor() as cur:
                     if now-last_size>=3600 or meta_read(cur,'storage_block','0')!='1': storage_monitor(cur,now)
@@ -1953,12 +2108,12 @@ def monitor_loop():
                 time.sleep(1)
             if db_failed:
                 db_failed=False
-                with db_conn() as conn,conn.cursor() as cur: admin_notice(cur,'db-restored:'+str(int(now//60)),'✅ Соединение с PostgreSQL восстановлено.')
+                with db_conn() as conn,conn.cursor() as cur: admin_notice(cur,'db-restored:'+str(int(now//60)),'✅ Соединение с базой данных SQLite восстановлено.')
         except Exception as e:
             heartbeat('db',False); report_error('monitor',e); db_failed=True
             if ADMIN_ID and now-last_db_alert>=SYSTEM_ALERT_INTERVAL:
                 last_db_alert=now
-                try: bot.send_message(ADMIN_ID,'🚨 PostgreSQL или внутренняя диагностика недоступны. Новые платежи могут быть заблокированы. Проверьте Railway.')
+                try: bot.send_message(ADMIN_ID,'🚨 База данных SQLite или внутренняя диагностика недоступны. Новые платежи могут быть заблокированы. Проверьте Bothost.')
                 except Exception: pass
         time.sleep(60)
 
@@ -2066,14 +2221,13 @@ def callback_reply(call,text=''):
     except Exception as e: report_error('callback_answer',e)
 
 def stop_set_item(cur,uid,pid,desired=None):
-    # Caller holds the stop-list transaction lock. None preserves legacy toggle behavior.
     if desired is None:
-        cur.execute('SELECT 1 FROM stop_list WHERE prod_id=%s',(pid,)); desired=not bool(cur.fetchone())
+        cur.execute('SELECT 1 FROM stop_list WHERE prod_id=?',(pid,)); desired=not bool(cur.fetchone())
     if desired:
-        cur.execute('INSERT INTO stop_list(prod_id) VALUES (%s) ON CONFLICT DO NOTHING',(pid,))
+        cur.execute('INSERT INTO stop_list(prod_id) VALUES (?) ON CONFLICT DO NOTHING',(pid,))
         if cur.rowcount: audit(cur,uid,'stoplist_add',pid)
         return '🔴 Убрано в стоп'
-    cur.execute('DELETE FROM stop_list WHERE prod_id=%s',(pid,))
+    cur.execute('DELETE FROM stop_list WHERE prod_id=?',(pid,))
     if cur.rowcount: audit(cur,uid,'stoplist_remove',pid)
     return '🟢 Снова в меню'
 
@@ -2083,7 +2237,6 @@ def stop_callback(call):
     data=call.data; msg=''; action=None
     with db_conn() as conn,conn.cursor() as cur:
         if data.startswith('sl_tog_') or data=='sl_clear_confirm':
-            cur.execute('SELECT pg_advisory_xact_lock(614321772)')
             if data=='sl_clear_confirm': cur.execute('DELETE FROM stop_list'); audit(cur,uid,'stoplist_clear'); action='clear'; msg='Стоп-лист очищен.'
             else:
                 rest=data[len('sl_tog_'):]; cat,sep,pid=rest.partition('_')
@@ -2115,16 +2268,16 @@ def mark_staff_ready(uid,*,key=None,number=None,allow_test=False):
     now=time.time()
     with db_conn() as conn,conn.cursor() as cur:
         if key is not None:
-            cur.execute("UPDATE orders SET status='ready',ready_at=%s,updated_at=%s WHERE order_key=%s AND status='cooking' AND paid_at IS NOT NULL AND refund_hold=FALSE AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR %s) RETURNING order_key,chat_id,order_no",(now,now,key,allow_test and uid==ADMIN_ID))
+            cur.execute("UPDATE orders SET status='ready',ready_at=?,updated_at=? WHERE order_key=? AND status='cooking' AND paid_at IS NOT NULL AND refund_hold=0 AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR ?) RETURNING order_key,chat_id,order_no",(now,now,key,allow_test and uid==ADMIN_ID))
         else:
-            cur.execute("UPDATE orders SET status='ready',ready_at=%s,updated_at=%s WHERE order_no=%s AND status='cooking' AND paid_at IS NOT NULL AND refund_hold=FALSE AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR %s) RETURNING order_key,chat_id,order_no",(now,now,number,allow_test and uid==ADMIN_ID))
+            cur.execute("UPDATE orders SET status='ready',ready_at=?,updated_at=? WHERE order_no=? AND status='cooking' AND paid_at IS NOT NULL AND refund_hold=0 AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR ?) RETURNING order_key,chat_id,order_no",(now,now,number,allow_test and uid==ADMIN_ID))
         o=cur.fetchone()
         if o:
             key=o['order_key']
             order_event(cur,key,'cooking','ready',uid,'staff_ready'); audit(cur,uid,'order_ready',key)
             enqueue(cur,'client-ready:'+key,o['chat_id'],'client',f'Мы уже все приготовили! Ждем Вас🫶🏻\nЗаказ №{o["order_no"]}',key)
             # Prevent unsent duplicate preparation notifications after this action, if a retry is still queued.
-            cur.execute("UPDATE notification_outbox SET terminal=TRUE WHERE order_key=%s AND kind IN ('barista','reminder') AND delivered_at IS NULL AND lease_token IS NULL",(key,))
+            cur.execute("UPDATE notification_outbox SET terminal=1 WHERE order_key=? AND kind IN ('barista','reminder') AND delivered_at IS NULL AND lease_token IS NULL",(key,))
     return o
 
 
@@ -2182,7 +2335,7 @@ def staff_order_command(message,cmd,args):
         send_text(chat,'Использование: /active_orders или /active_orders НОМЕР_СТРАНИЦЫ'); return
     page=int(args or '1'); size=ACTIVE_ORDERS_PAGE_SIZE
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute("SELECT * FROM orders WHERE (status IN ('scheduled','cooking') OR refund_hold) AND paid_at IS NOT NULL AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR %s) ORDER BY CASE status WHEN 'cooking' THEN 0 ELSE 1 END,COALESCE(target_at,paid_at),order_no LIMIT %s OFFSET %s",(is_admin(uid,chat),size+1,(page-1)*size))
+        cur.execute("SELECT * FROM orders WHERE (status IN ('scheduled','cooking') OR refund_hold) AND paid_at IS NOT NULL AND COALESCE(refund_decision,'')<>'cancel' AND (NOT test_order OR ?) ORDER BY CASE status WHEN 'cooking' THEN 0 ELSE 1 END,COALESCE(target_at,paid_at),order_no LIMIT ? OFFSET ?",(is_admin(uid,chat),size+1,(page-1)*size))
         rows=cur.fetchall()
     if not rows:
         send_text(chat,'Незавершённых оплаченных заказов нет.' if page==1 else 'На этой странице заказов нет. /active_orders — первая страница.'); return
@@ -2227,14 +2380,14 @@ def operations_command(message,cmd,args,respond=None):
         if cmd=='refund_decision':
             if len(bits)!=2 or not re.fullmatch(r'[0-9]{1,18}',bits[0]) or bits[1] not in ('continue','cancel'): text='Использование: /refund_decision НОМЕР continue|cancel'
             else:
-                cur.execute('SELECT * FROM orders WHERE order_no=%s FOR UPDATE',(int(bits[0]),)); o=cur.fetchone()
+                cur.execute('SELECT * FROM orders WHERE order_no=?',(int(bits[0]),)); o=cur.fetchone()
                 if not o or not o['refund_hold']: text='Нет заказа, ожидающего решения о полном возврате.'
                 else:
-                    decision=bits[1]; key=o['order_key']; cur.execute('UPDATE orders SET refund_hold=FALSE,refund_decision=%s WHERE order_key=%s',(decision,key)); audit(cur,uid,'refund_'+decision,key)
+                    decision=bits[1]; key=o['order_key']; cur.execute('UPDATE orders SET refund_hold=0,refund_decision=? WHERE order_key=?',(decision,key)); audit(cur,uid,'refund_'+decision,key)
                     text=f'Заказ №{o["order_no"]}: '+('разрешено выдать без повторной оплаты' if decision=='continue' else 'приготовление отменено')
                     enqueue(cur,'refund-decision:'+key,order_staff_chat(o),'barista',order_test_prefix(o)+text,key,decision=='continue' and o['status']=='cooking'); enqueue(cur,'refund-decision-client:'+key,o['chat_id'],'client',text,key)
         else:
-            cur.execute('SELECT pg_advisory_xact_lock(%s)',(OPS_LOCK,)); state=ops_state(cur,now)
+            state=ops_state(cur,now)
             if not bits:
                 visible=state if admin else public_ops(state)
                 lines=['Настройки кофейни:']
@@ -2281,13 +2434,13 @@ def period_payments(cur,args,now):
     period=report_period(args,now)
     if not period: return '/payments today|yesterday|week|month|ГГГГ-ММ-ДД'
     start,end=period; lo,hi=start.timestamp(),end.timestamp()
-    cur.execute("""SELECT p.currency,p.status,COALESCE(o.test_order,FALSE) AS test,count(*) AS n,sum(p.amount_minor) AS amount
-        FROM payments p LEFT JOIN orders o ON p.order_key=o.order_key WHERE p.paid_at>=%s AND p.paid_at<%s GROUP BY 1,2,3""",(lo,hi)); paid=cur.fetchall()
+    cur.execute("""SELECT p.currency,p.status,COALESCE(o.test_order,0) AS test,count(*) AS n,sum(p.amount_minor) AS amount
+        FROM payments p LEFT JOIN orders o ON p.order_key=o.order_key WHERE p.paid_at>=? AND p.paid_at<? GROUP BY 1,2,3""",(lo,hi)); paid=cur.fetchall()
     cur.execute("""WITH settled AS (SELECT r.*,SUM(r.amount_minor) OVER(PARTITION BY r.provider_charge_id,r.currency ORDER BY r.created_at,r.refund_id) AS cumulative FROM payment_refunds r WHERE r.status='succeeded')
-        SELECT r.currency,COALESCE(o.test_order,FALSE) AS test,COALESCE(p.status='accepted' AND p.currency=r.currency,FALSE) AS accepted,count(*) AS n,sum(r.amount_minor) AS amount,
+        SELECT r.currency,COALESCE(o.test_order,0) AS test,COALESCE(p.status='accepted' AND p.currency=r.currency,0) AS accepted,count(*) AS n,sum(r.amount_minor) AS amount,
         count(*) FILTER(WHERE p.amount_minor<=r.cumulative AND p.amount_minor>r.cumulative-r.amount_minor) AS full_n
         FROM settled r LEFT JOIN payments p ON p.provider_charge_id=r.provider_charge_id LEFT JOIN orders o ON o.order_key=p.order_key
-        WHERE r.created_at>=%s AND r.created_at<%s GROUP BY 1,2,3""",(lo,hi)); refunds=cur.fetchall()
+        WHERE r.created_at>=? AND r.created_at<? GROUP BY 1,2,3""",(lo,hi)); refunds=cur.fetchall()
     lines=[f'Онлайн-операции: {start.strftime("%d.%m.%Y")} – {(end-timedelta(days=1)).strftime("%d.%m.%Y")} (Саратов)']; net={}
     for r in paid:
         label=PAYMENT_STATUS_LABELS.get(r['status'],r['status']); test='тест' if r['test'] else 'обычные / не сопоставленные'; lines.append(f'{label} ({test}): {r["n"]} · {format_money(r["amount"],r["currency"])}')
@@ -2321,42 +2474,42 @@ def admin_command(message,cmd,args,respond=None):
             bits=args.split()
             if not bits: text=storage_report(cur,True)
             elif len(bits)==3 and bits[0]=='volume':
-                cur.execute('SELECT pg_advisory_xact_lock(614321780)')
                 try:
                     used,total=(int(Decimal(x)*1000000) for x in bits[1:]); assert 0<=used<=total<=10**12 and total>0
-                except (ValueError,InvalidOperation,OverflowError,AssertionError): text='Использование: /storage volume 64 500 (МБ, как в Railway Metrics)'
+                except (ValueError,InvalidOperation,OverflowError,AssertionError): text='Использование: /storage volume 64 500 (МБ)'
                 else:
                     meta_write(cur,'storage_volume',json.dumps(dict(used=used,total=total,at=now)))
                     if used*100>=95*total: meta_write(cur,'storage_block','1')
                     audit(cur,uid,'storage_volume',f'{used}/{total}'); storage_monitor(cur,now); text=storage_report(cur,True)
             elif bits==['resume','ПОДТВЕРЖДАЮ']:
-                cur.execute('SELECT pg_advisory_xact_lock(614321780)')
                 sample=storage_sample(cur)
-                if not sample or now-sample['at']>STORAGE_FRESH or sample['used']*100>=85*sample['total']: text='Нужен свежий фактический замер тома ниже 85%. /storage volume ИСПОЛЬЗОВАНО ВСЕГО'
+                disk=disk_volume_stats()
+                ok_disk = disk is not None and disk['used']*100<85*disk['total']
+                ok_sample = sample is not None and now-sample['at']<=STORAGE_FRESH and sample['used']*100<85*sample['total']
+                if not (ok_sample or ok_disk): text='Нужен свежий фактический замер тома ниже 85%. /storage volume ИСПОЛЬЗОВАНО ВСЕГО'
                 else:
                     DISK_FAULT.clear(); meta_write(cur,'storage_block','0'); audit(cur,uid,'storage_resume'); text='Блокировка снята после подтверждения. Другие ограничения сохраняются.'
             else: text='Использование: /storage, /storage volume ИСПОЛЬЗОВАНО ВСЕГО, /storage resume ПОДТВЕРЖДАЮ'
         elif cmd=='health':
-            s=status_snapshot(); cur.execute('SELECT pg_database_size(current_database()) AS n'); size=cur.fetchone()['n']
-            cur.execute('SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE'); q=cur.fetchone()['n']
+            s=status_snapshot(); size=db_file_size()
+            cur.execute('SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=0'); q=cur.fetchone()['n']
             cur.execute("SELECT count(*) AS n FROM payments WHERE status IN ('review','unmatched') AND resolved_at IS NULL"); issues=cur.fetchone()['n']
-            cur.execute("SELECT count(*) AS n FROM pg_stat_activity WHERE application_name='calido_v2'"); connections=cur.fetchone()['n']
             mem='н/д'
             try:
                 with open('/proc/self/status',encoding='utf-8') as f:
                     match=re.search(r'^VmRSS:\s+(\d+)\s+kB',f.read(),re.M)
                     if match: mem=f'{int(match.group(1))/1024:.1f} МБ'
             except OSError: pass
-            text=(f'☕️ Calido Coffee — диагностика\nPostgreSQL: доступна\nTelegram polling: {"работает" if now-s["poll"]<90 else "нет свежего сигнала"}\n'
+            text=(f'☕️ Calido Coffee — диагностика\nSQLite: доступна ({DB_PATH})\nTelegram polling: {"работает" if now-s["poll"]<90 else "нет свежего сигнала"}\n'
                 f'Право polling: {"получено" if s["poll_leader"] else "ожидание"}\n'
                 f'Кнопка меню: {"синхронизирована" if s["menu_sync_ok"] is True else "не подтверждена"} (v={MINI_APP_VERSION})\n'
                 f'Планировщик: {"работает" if now-s["scheduler"]<30 else "нет сигнала"}\nОчередь: {q}\n'
                 f'ЮKassa: {"OK" if provider_enabled() and s["reconcile_ok"] and now-s["reconcile"]<=900 else "не проверена / ошибка / ручной режим"}\nПроблемные платежи: {issues}\n'
-                f'База: {size/1024/1024:.2f} МБ\nRAM процесса: {mem}\nСоединения: {connections}/{DB_MAX}\n'
+                f'База: {size/1024/1024:.2f} МБ\nRAM процесса: {mem}\nСоединение: SQLite WAL\n'
                 f'Время работы: {int((now-STARTED)/60)} мин.\nПриём новых заказов: {"включён" if accepting_orders(cur) else "приостановлен"}')
             text+='\n\n'+storage_report(cur)
         elif cmd=='queue':
-            cur.execute('''SELECT kind,count(*) AS n,min(created_at) AS oldest FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE GROUP BY kind ORDER BY kind'''); rows=cur.fetchall()
+            cur.execute('''SELECT kind,count(*) AS n,min(created_at) AS oldest FROM notification_outbox WHERE delivered_at IS NULL AND terminal=0 GROUP BY kind ORDER BY kind'''); rows=cur.fetchall()
             text='Очередь уведомлений:\n'+('\n'.join(f'{r["kind"]}: {r["n"]} (старейшее {int((now-r["oldest"])/60)} мин.)' for r in rows) or 'Пусто.')
         elif cmd=='payments':
             text=period_payments(cur,args,now)
@@ -2366,37 +2519,37 @@ def admin_command(message,cmd,args,respond=None):
             cur.execute("SELECT order_key,order_no,status,issue FROM orders WHERE status IN ('payment_processing','payment_review') ORDER BY created_at DESC LIMIT 20")
             text+='\n\nЗаказы с неопределённым состоянием:\n'+('\n'.join(f'№{r["order_no"]} • {ORDER_STATUS_LABELS.get(r["status"], "Неизвестный статус")} • {r["issue"] or ""}\n{r["order_key"]}' for r in cur.fetchall()) or 'Нет.')
         elif cmd=='errors':
-            cur.execute('SELECT key FROM monitor_alerts WHERE active=TRUE'); active_keys={r['key'] for r in cur.fetchall()}
+            cur.execute('SELECT key FROM monitor_alerts WHERE active=1'); active_keys={r['key'] for r in cur.fetchall()}
             cur.execute("SELECT count(*) AS n FROM payments WHERE status IN ('review','unmatched') AND resolved_at IS NULL"); financial=cur.fetchone()['n']
-            cur.execute("SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=FALSE AND kind IN ('barista','reminder') AND created_at<%s",(now-120,)); delayed=cur.fetchone()['n']
-            cur.execute('SELECT * FROM technical_errors WHERE created_at>=%s ORDER BY id DESC LIMIT 25',(now-7*86400,)); rows=cur.fetchall()
-            cur.execute("SELECT count(*) AS n FROM orders WHERE status='payment_review' OR (status='payment_processing' AND processing_at<%s)",(now-900,)); stuck=cur.fetchone()['n']
+            cur.execute("SELECT count(*) AS n FROM notification_outbox WHERE delivered_at IS NULL AND terminal=0 AND kind IN ('barista','reminder') AND created_at<?",(now-120,)); delayed=cur.fetchone()['n']
+            cur.execute('SELECT * FROM technical_errors WHERE created_at>=? ORDER BY id DESC LIMIT 25',(now-7*86400,)); rows=cur.fetchall()
+            cur.execute("SELECT count(*) AS n FROM orders WHERE status='payment_review' OR (status='payment_processing' AND processing_at<?)",(now-900,)); stuck=cur.fetchone()['n']
             text=format_errors_report(current_technical_issues(status_snapshot(),now,active_keys,financial,delayed,stuck),rows)
         elif cmd=='revoke_sessions':
             if not args.isdigit(): text='Использование: /revoke_sessions TELEGRAM_ID'
             else:
-                cur.execute('UPDATE sessions SET revoked=TRUE WHERE chat_id=%s',(int(args),)); n=cur.rowcount; audit(cur,uid,'revoke_sessions',args); text=f'Отозвано сессий: {n}.'
+                cur.execute('UPDATE sessions SET revoked=1 WHERE chat_id=?',(int(args),)); n=cur.rowcount; audit(cur,uid,'revoke_sessions',args); text=f'Отозвано сессий: {n}.'
         elif cmd=='release_payment':
             if not args: text='После проверки в ЮKassa: /release_payment КЛЮЧ ПОДТВЕРЖДАЮ\nНе используйте, если платёж ещё обрабатывается.'
             else:
                 bits=args.split(); key=bits[0]
                 if len(bits)!=2 or bits[1]!='ПОДТВЕРЖДАЮ': text='Требуется явное подтверждение: /release_payment КЛЮЧ ПОДТВЕРЖДАЮ'
                 else:
-                    cur.execute('SELECT * FROM orders WHERE order_key=%s',(key,)); o=cur.fetchone()
+                    cur.execute('SELECT * FROM orders WHERE order_key=?',(key,)); o=cur.fetchone()
                     if not o: text='Заказ не найден.'
                     else:
-                        lock_user(cur,o['chat_id']); cur.execute('SELECT * FROM orders WHERE order_key=%s FOR UPDATE',(key,)); o=cur.fetchone()
-                        cur.execute('SELECT 1 FROM payments WHERE order_key=%s LIMIT 1',(key,)); payment=cur.fetchone()
+                        lock_user(cur,o['chat_id']); cur.execute('SELECT * FROM orders WHERE order_key=?',(key,)); o=cur.fetchone()
+                        cur.execute('SELECT 1 FROM payments WHERE order_key=? LIMIT 1',(key,)); payment=cur.fetchone()
                         if not o or payment or o['paid_at'] or o['status'] not in ('payment_processing','payment_review'): text='Освобождение запрещено: есть платёж или неподходящий статус.'
                         else:
                             # Keep processing_at as a historical marker; a later confirmation cannot disappear.
-                            cur.execute("UPDATE orders SET status='expired',processing_at=COALESCE(processing_at,%s),issue='manually_released',updated_at=%s WHERE order_key=%s",(now,now,key))
+                            cur.execute("UPDATE orders SET status='expired',processing_at=COALESCE(processing_at,?),issue='manually_released',updated_at=? WHERE order_key=?",(now,now,key))
                             order_event(cur,key,o['status'],'expired',uid,'manual_release_verified'); audit(cur,uid,'manual_release',key); text='Заказ освобождён. Клиент может оформить новый. Старый счёт больше не принимается.'
         elif cmd=='resolve_payment':
             bits=args.split()
             if len(bits)!=2 or not bits[0].isdigit() or bits[1]!='ПОДТВЕРЖДАЮ': text='После ручной проверки: /resolve_payment ID ПОДТВЕРЖДАЮ. Это не возврат и не подтверждение заказа.'
             else:
-                cur.execute("UPDATE payments SET resolved_at=%s WHERE id=%s AND status IN ('review','unmatched') AND resolved_at IS NULL",(now,int(bits[0]))); n=cur.rowcount; audit(cur,uid,'payment_issue_resolved',bits[0]); text=f'Отмечено проверенными: {n}. Статус заказа не изменён.'
+                cur.execute("UPDATE payments SET resolved_at=? WHERE id=? AND status IN ('review','unmatched') AND resolved_at IS NULL",(now,int(bits[0]))); n=cur.rowcount; audit(cur,uid,'payment_issue_resolved',bits[0]); text=f'Отмечено проверенными: {n}. Статус заказа не изменён.'
         else: return
     respond(chat,text,markup)
 
@@ -2438,8 +2591,8 @@ def panel_order_filter(kind,now):
     # Fixed SQL fragments only. All values are bound separately.
     if kind=='cooking': return "status='cooking' AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",()
     if kind=='scheduled': return "status='scheduled' AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",()
-    if kind=='ready': return "status='ready' AND ready_at>=%s AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",(now-86400,)
-    if kind=='late': return "status IN ('scheduled','cooking') AND NOT refund_hold AND customer_received_at IS NULL AND COALESCE(refund_decision,'')<>'cancel' AND target_at<%s",(now-300,)
+    if kind=='ready': return "status='ready' AND ready_at>=? AND NOT refund_hold AND COALESCE(refund_decision,'')<>'cancel'",(now-86400,)
+    if kind=='late': return "status IN ('scheduled','cooking') AND NOT refund_hold AND customer_received_at IS NULL AND COALESCE(refund_decision,'')<>'cancel' AND target_at<?",(now-300,)
     if kind=='hold': return 'refund_hold',()
     if kind=='refunds': return 'refund_minor>0',()
     raise ValueError('Unknown order filter')
@@ -2447,12 +2600,12 @@ def panel_order_filter(kind,now):
 def panel_read_orders(admin,kind,page):
     clause,params=panel_order_filter(kind,time.time()); size=5
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT * FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR %s) AND ('+clause+') ORDER BY '+('COALESCE(ready_at,paid_at) DESC' if kind in ('ready','refunds') else 'COALESCE(target_at,paid_at)')+',order_no LIMIT %s OFFSET %s',(admin,*params,size+1,(page-1)*size))
+        cur.execute('SELECT * FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR ?) AND ('+clause+') ORDER BY '+('COALESCE(ready_at,paid_at) DESC' if kind in ('ready','refunds') else 'COALESCE(target_at,paid_at)')+',order_no LIMIT ? OFFSET ?',(admin,*params,size+1,(page-1)*size))
         return cur.fetchall()
 
 def panel_get_order(admin,number):
     with db_conn() as conn,conn.cursor() as cur:
-        cur.execute('SELECT * FROM orders WHERE order_no=%s AND paid_at IS NOT NULL AND (NOT test_order OR %s)',(number,admin)); return cur.fetchone()
+        cur.execute('SELECT * FROM orders WHERE order_no=? AND paid_at IS NOT NULL AND (NOT test_order OR ?)',(number,admin)); return cur.fetchone()
 
 def panel_order_text(o):
     labels={'cooking':'⏳ Готовится','scheduled':'📅 Предзаказ','ready':'✅ Готов'}
@@ -2496,7 +2649,7 @@ def panel_page(uid,chat,page,*args):
     if not admin and page not in ('main','orders','orderlist','order','load','loadgroup','loadduration','service','servicegroup'): raise PermissionError('Admin only')
     if page=='main':
         with db_conn() as conn,conn.cursor() as cur:
-            s=ops_state(cur); cur.execute("SELECT count(*) AS n FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR %s) AND (status IN ('cooking','scheduled') OR refund_hold) AND COALESCE(refund_decision,'')<>'cancel'",(admin,)); active=cur.fetchone()['n']
+            s=ops_state(cur); cur.execute("SELECT count(*) AS n FROM orders WHERE paid_at IS NOT NULL AND (NOT test_order OR ?) AND (status IN ('cooking','scheduled') OR refund_hold) AND COALESCE(refund_decision,'')<>'cancel'",(admin,)); active=cur.fetchone()['n']
             stopped=len(strict_stoplist(cur)) if admin else None
             enabled=accepting_orders(cur)
         text='☕ Calido Coffee · '+('Администрирование' if admin else 'Рабочая панель')+'\nВерсия 2.2.1\n\n'+f'📦 Незавершённых заказов: {active}\n'+(f'🛑 Позиций в стопе: {stopped}\n' if admin else '')+('🟢 Общий приём разрешён (по графику)' if enabled else '🔴 Общий приём заблокирован')+'\n\n'+panel_ops_text(s,admin)
@@ -2577,7 +2730,7 @@ def panel_page(uid,chat,page,*args):
         return '⚙️ Настройки\nДля операций, требующих ввода ID или ручной проверки, сохранены текстовые команды.',[[panel_button('👥 Управление сессиями','page','sessions')],[panel_button('🔐 Защита хранилища','page','storage_settings')],[panel_button('💳 Ручные решения по платежам','page','manual_payment')],[panel_button('📖 Список команд','read','help','',('settings',))]]+panel_back()
     if page=='sessions': return '👥 Управление сессиями\n/myid — ваш ID\n/revoke_sessions TELEGRAM_ID — отозвать сессии указанного клиента.\nПроверьте ID перед вводом.',panel_back('settings')
     if page=='storage_settings':
-        return '🔐 Защита хранилища\nВведите свежий фактический замер Railway: /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ.\nРазблокировка возможна только после проверки порога.',[[panel_button('💾 Текущий отчёт','read','storage','',('storage_settings',))],[panel_button('Снять блокировку','confirm','Снять защитную блокировку? Требуется свежий замер ниже 85%.','storage','resume ПОДТВЕРЖДАЮ',('storage_settings',))]]+panel_back('settings')
+        return '🔐 Защита хранилища\nТекущий статус диска контейнера доступен по кнопке ниже (ручной замер: /storage volume ИСПОЛЬЗОВАНО_МБ ВСЕГО_МБ).\nРазблокировка возможна только после проверки порога.',[[panel_button('💾 Текущий отчёт','read','storage','',('storage_settings',))],[panel_button('Снять блокировку','confirm','Снять защитную блокировку? Требуется свежий замер ниже 85%.','storage','resume ПОДТВЕРЖДАЮ',('storage_settings',))]]+panel_back('settings')
     if page=='manual_payment': return '💳 Ручные решения\nСначала сверить платёж в ЮKassa.\n/release_payment КЛЮЧ ПОДТВЕРЖДАЮ — только после проверки, что платёж не состоялся.\n/resolve_payment ID ПОДТВЕРЖДАЮ — отметить аномалию проверенной.\nЭти опасные команды оставлены ручными.',panel_back('settings')
     raise ValueError('Unknown panel page')
 
@@ -2599,7 +2752,7 @@ def panel_action(uid,chat,action):
             o=mark_staff_ready(uid,number=int(arg),allow_test=admin); text=f'✅ Заказ №{arg} готов. Уведомление в очереди.' if o else 'Заказ уже готов или недоступен для этого действия.'
         elif cmd=='stop_clear':
             with db_conn() as conn,conn.cursor() as cur:
-                cur.execute('SELECT pg_advisory_xact_lock(614321772)'); cur.execute('DELETE FROM stop_list'); audit(cur,uid,'stoplist_clear')
+                cur.execute('DELETE FROM stop_list'); audit(cur,uid,'stoplist_clear')
             invalidate_stoplist(); text='Стоп-лист очищен.'
         elif cmd in ('load','service','test','refund_decision','reconcile','storage'): text=panel_command_result(uid,chat,cmd,arg)
         else: raise ValueError('Unknown action')
@@ -2609,7 +2762,6 @@ def panel_action(uid,chat,action):
         cat,pid,desired=args
         if cat not in CATEGORY_LABELS or pid not in MENU_CATALOG or MENU_CATALOG[pid]['category']!=cat: raise ValueError('Unknown product')
         with db_conn() as conn,conn.cursor() as cur:
-            cur.execute('SELECT pg_advisory_xact_lock(614321772)')
             stop_set_item(cur,uid,pid,desired)
         invalidate_stoplist(); return panel_page(uid,chat,'stopcat',cat)
     raise ValueError('Unknown panel action')
@@ -2732,7 +2884,7 @@ def ordinary_update(update):
         report_error('telegram_command',e)
         if update.callback_query: callback_reply(update.callback_query,'Временная ошибка. Попробуйте снова.')
         elif update.message and update.message.from_user and can_ready(update.message.from_user.id,update.message.chat.id):
-            try: bot.send_message(update.message.chat.id,'Временная ошибка выполнения команды. Проверьте Railway.')
+            try: bot.send_message(update.message.chat.id,'Временная ошибка выполнения команды. Проверьте логи Bothost.')
             except Exception: pass
 
 # === LONG POLLING С СОХРАНЕНИЕМ ПЛАТЕЖЕЙ ДО ПОДТВЕРЖДЕНИЯ OFFSET ===
@@ -2749,36 +2901,48 @@ def queue_command(update):
         future.add_done_callback(lambda _:command_slots.release())
     except Exception: command_slots.release(); raise
 
+_poll_thread_lock = threading.Lock()
+
 @contextmanager
 def polling_leadership():
-    # Pin a single pool connection for the entire polling tenure. No transaction is held open.
-    # Close rather than return it to the pool: a session-level lock must not leak to another user.
-    acquired = db_slots.acquire(timeout=DB_WAIT)
-    conn = None
-    if not acquired: raise Busy('Нет свободного соединения для polling.')
+    # Single-instance OS file lock next to the SQLite database (+ in-process guard).
+    if not _poll_thread_lock.acquire(blocking=False):
+        yield None
+        return
+    fd = None
+    locked = False
     try:
-        init_pool()
-        conn = db_pool.getconn()
-        conn.rollback()
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            cur.execute('SELECT pg_try_advisory_lock(%s::bigint) AS locked',(POLL_LOCK_KEY,))
-            locked = cur.fetchone()['locked']
-        yield conn if locked else None
+        lock_path = DB_PATH + '.poll.lock'
+        parent = os.path.dirname(os.path.abspath(lock_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = open(lock_path, 'a+', encoding='utf-8')
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                locked = False
+        else:
+            locked = True
+        yield fd if locked else None
     finally:
-        try:
-            if conn is not None:
-                db_pool.putconn(conn,close=True)
-        finally:
-            db_slots.release()
+        if fd is not None:
+            if locked and fcntl is not None:
+                try:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fd.close()
+            except OSError:
+                pass
+        _poll_thread_lock.release()
 
 
-def check_poll_connection(conn):
-    # A connection loss releases the lock in PostgreSQL. Never silently reconnect this session.
-    if conn.closed: raise psycopg2.InterfaceError('Polling lock connection closed')
-    with conn.cursor() as cur:
-        cur.execute('SELECT 1')
-        cur.fetchone()
+def check_poll_connection(leader):
+    if leader is None or leader.closed:
+        raise sqlite3.OperationalError('Polling lock handle closed')
 
 
 def run_bot():
@@ -2824,7 +2988,7 @@ def run_bot():
                                     else: queue_command(upd)
                                     offset=upd.update_id+1
                                     heartbeat('poll')
-                            except (psycopg2.InterfaceError, psycopg2.OperationalError) as e:
+                            except (sqlite3.Error, OSError) as e:
                                 # Recheck leadership outside the processing error handler before polling again.
                                 check_poll_connection(leader)
                                 report_error('telegram_update',e); time.sleep(3)
@@ -2847,4 +3011,4 @@ if __name__=='__main__':
     init_db()
     for name,target in [('poll',run_bot),('outbox',outbox_loop),('scheduler',scheduler_loop),('reconcile',reconcile_loop),('monitor',monitor_loop)]:
         threading.Thread(name=name,target=target,daemon=True).start()
-    serve(app,host='0.0.0.0',port=int(os.environ.get('PORT','8080')),threads=8,max_request_body_size=131072,channel_timeout=30)
+    serve(app,host='0.0.0.0',port=int(os.environ.get('PORT','3000')),threads=8,max_request_body_size=131072,channel_timeout=30)
