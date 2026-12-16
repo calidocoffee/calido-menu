@@ -54,7 +54,7 @@ ORDERS_ENABLED = os.environ.get('ORDERS_ENABLED', '1') == '1'
 # Trust X-Real-IP only when explicitly enabled behind a trusted reverse proxy.
 TRUST_RAILWAY_PROXY = os.environ.get('TRUST_PROXY', os.environ.get('TRUST_RAILWAY_PROXY', '0')) == '1'
 # Увеличивайте версию при публикации нового index.html (после успешной GitHub Pages).
-MINI_APP_VERSION = '39'
+MINI_APP_VERSION = '40'
 MENU_URL = 'https://calidocoffee.github.io/calido-menu/?v=' + MINI_APP_VERSION
 FRONTEND_ORIGIN = 'https://calidocoffee.github.io'
 SARATOV_TZ = timezone(timedelta(hours=4))
